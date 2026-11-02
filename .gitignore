@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+
+# Training outputs
+checkpoints/
+outputs/
+runs/
+wandb/
+*.ckpt
+*.npz
+*.pkl
+
+# Data
+data/
+
+# Secrets / editor
+.env
+.vscode/
