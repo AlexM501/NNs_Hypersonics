@@ -1,7 +1,0 @@
-Best Run
-
-Error u: 8.892872e-03
-Error v: 5.388247e-01
-
-Error u: 3.268404e-02
-Error v: 6.092741e-01
