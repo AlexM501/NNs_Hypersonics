@@ -3,7 +3,7 @@
 
 
 # Training outputs
-
+*.pkl
 
 # Data
 
