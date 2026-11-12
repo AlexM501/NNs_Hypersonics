@@ -22,13 +22,13 @@ import numpy as np
 import optax
 from tqdm import trange
 import matplotlib.pyplot as plt
-from typing import NamedTuple
+from typing import NamedTuple, Callable
 from functools import partial
 from pydoe import lhs
 from matplotlib.lines import Line2D
 import pickle
 import os
-import optimistix as optx
+import optimistix as optx 
 import equinox as eqx
 
 jax.config.update("jax_enable_x64", True)
@@ -115,8 +115,8 @@ def init_network_params(sizes, key):
 
 def init_dynamic_weights(N_d, N_f):
     
-    # Boundary loss weights (start large)
-    lambda_d = jnp.ones((N_d, 1)) *10
+    # Boundary loss weights 
+    lambda_d = jnp.ones((N_d, 1)) 
     
     # Residual loss weights
     lambda_f = jnp.ones((3, N_f))
@@ -194,7 +194,6 @@ def loss_df(params, x, y, u_train, lambda_d):
     p_ref1 = p_fn(params, 0.05, 0.0)   #gauge: p=0 at inlet
     p_loss = p_ref1**2
 
-
     #p_out = vmap(p_fn, (None, 0, 0))(params, xx4[:, 0], xx4[:, 1]) #p=0 at outlet
     #p_loss = jnp.mean(p_out**2)
 
@@ -257,16 +256,12 @@ def loss_ff(params, x_f, y_f, lambda_f):
 
     loss_momu  = jnp.mean((lambda_f[0] * res1)**2)
     loss_momv  = jnp.mean((lambda_f[1] * res2)**2)
-    loss_cont = jnp.mean((lambda_f[2] * res3)**2)     
+    loss_cont = jnp.mean((lambda_f[2] * res3)**2)    
 
-    raw = jnp.mean(res1 ** 2) + jnp.mean(res2 ** 2) + jnp.mean(res3 ** 2)  
-
-    """     jax.debug.print("|λ_u|={a:.3e}  |λ_v|={b:.3e}  |λ_c|={c:.3e}",
-                a=jnp.linalg.norm(lambda_f[0]),
-                b=jnp.linalg.norm(lambda_f[1]),
-                c=jnp.linalg.norm(lambda_f[2]))            """                    
+    loss_press =  jnp.mean((p_x)**2) + jnp.mean((p_y)**2)
+    raw = jnp.mean(res1 ** 2) + jnp.mean(res2 ** 2) + jnp.mean(res3 ** 2) + loss_press                 
                                                          
-    return loss_momu + loss_momv + loss_cont, raw
+    return loss_momu + loss_momv + loss_cont + loss_press, raw
 
 
 # ---------------------------------------------------------
@@ -281,187 +276,150 @@ def predict_y(params, x, y):
     
     return y_pred
 
-def make_adam(lr_net, lr_lam, decay_steps, decay_rate):
+def make_adam(lr_net, lr_lam, end_value, decay_steps):
+
     def labels(params):
         return {'net': tree_util.tree_map(lambda _: 'net', params['net']),
                 'lambda_d': 'lam',
                 'lambda_f': 'lam'}
 
     # lr(step) = lr_net * decay_rate ** (step / decay_steps)
-    lr_sched = optax.exponential_decay(
-        init_value=lr_net,
-        transition_steps=decay_steps,
-        decay_rate=decay_rate,
-        staircase=False,      # True = drops in discrete steps every decay_steps
-        end_value=1e-6,       # optional lower bound on the learning rate
-    )
+    lr_sched = optax.linear_schedule(
+        init_value=lr_net, 
+        end_value=end_value,
+        transition_steps=decay_steps)
 
     return optax.multi_transform(
         {'net': optax.adam(lr_sched),                                # descent, decaying LR
          'lam': optax.chain(optax.adam(lr_lam), optax.scale(-1.0))}, # ascent, constant LR
         labels)   
 
-def make_lbfgs(memory_size=10):
-    # L-BFGS with optax's default zoom line search (strong Wolfe conditions)
-    return optax.lbfgs(memory_size=memory_size)
 
 
 # ---------------------------------------------------------
 # One adam optimizer step
 # ---------------------------------------------------------
 @partial(jit, static_argnames='optimizer')
-def step_adam(opt_state, params, x_d, y_d, x_f, y_f, u_d, optimizer):
+def step_adam(opt_state, params, x_d, y_d, x_f, y_f, u_d, optimizer, it):
     
     """One SA-PINN step: minimise over network params, maximise over lambdas."""
 
-    def total_loss(params):
+    def total_loss(params, it):
+        a = 2000
+        b = jnp.exp(-a/it)
+
+        bias_f = b / (1 + b)    #slowly adds in physics
+        bias_d = 1 / (1 + b)
         
         ld_w, ld = loss_df(params['net'], x_d, y_d, u_d, params['lambda_d'])
         lp_w, lp = loss_ff(params['net'], x_f, y_f, params['lambda_f'])
-        return ld_w + lp_w, (ld, lp)                # (value to differentiate, aux)
+        return ld_w*bias_d + lp_w*bias_f, (ld, lp)                # (value to differentiate, aux)
 
-    (_, (ld, lp)), grads = value_and_grad(total_loss, has_aux=True)(params)
+    (_, (ld, lp)), grads = value_and_grad(total_loss, has_aux=True)(params, it)  #pass unweighted loss
     updates, opt_state = optimizer.update(grads, opt_state, params)
     params = optax.apply_updates(params, updates)
     return params, opt_state, ld, lp
 
 # ---------------------------------------------------------
-# One lbfgs optimizer step
+# (optimistix SSBroyden)
 # ---------------------------------------------------------
 
-@partial(jit, static_argnames='optimizer')
-def step_lbfgs(opt_state, params, x_d, y_d, x_f, y_f, u_d, optimizer):
+class BFGSBacktracking(optx.AbstractSSBFGS):
+    """Self-scaled BFGS + backtracking Armijo line search."""
 
-    """One L-BFGS step: minimise over network params, lambdas frozen."""
+    rtol: float
+    atol: float
+    norm: Callable
+    use_inverse: bool
+    descent: optx.AbstractDescent
+    search: optx.AbstractSearch
+    verbose: Callable[..., None]
 
-    def total_loss(net):
-
-        ld_w, ld = loss_df(net, x_d, y_d, u_d, params['lambda_d'])
-        lp_w, lp = loss_ff(net, x_f, y_f, params['lambda_f'])
-        return ld_w + lp_w, (ld, lp)                # (value to differentiate, aux)
-
-    def scalar_loss(net):                        # line search needs value only
-        return total_loss(net)[0]
-
-    (value, (ld, lp)), grads = value_and_grad(total_loss, has_aux=True)(params['net'])
-    updates, opt_state = optimizer.update(
-        grads, opt_state, params['net'],
-        value=value, grad=grads, value_fn=scalar_loss)
-    net = optax.apply_updates(params['net'], updates)
-    return {**params, 'net': net}, opt_state, ld, lp
+    def __init__(self, rtol, atol, norm=optx.max_norm, use_inverse=True, verbose=False):
+        self.rtol = rtol
+        self.atol = atol
+        self.norm = norm
+        self.use_inverse = use_inverse
+        self.descent = optx.NewtonDescent()
+        self.search = optx.BacktrackingArmijo()
+        # Borrow optimistix's own conversion of `verbose` into a print function
+        self.verbose = optx.BFGS(rtol=rtol, atol=atol, verbose=verbose).verbose
 
 
-# ---------------------------------------------------------
-# One self-scaled quasi-Newton step (optimistix SSBFGS / SSBroyden)
-# ---------------------------------------------------------
+def train_optimistix(x_d, y_d, x_f, y_f, u_train, nIter, state):
 
-OPTX_SOLVERS = {
-    'ssbfgs':    optx.SSBFGS,     # self-scaled BFGS, Zoom line search
-    'ssbroyden': optx.SSBroyden,  # self-scaled Broyden, backtracking Armijo line search
-}
+    solver = BFGSBacktracking(rtol=1e-14, atol=1e-14, verbose=False)
+    #solver = BFGSTrustRegion(rtol=1e-10, atol=1e-10, verbose=["loss"])
+    
+    solver = optx.BestSoFarMinimiser(solver)
 
-def make_optx(name, rtol=1e-12, atol=1e-12):
-    # Dense inverse-Hessian approximation. Tolerances are tiny so the solver
-    # runs for nIter steps unless it converges.
-    return OPTX_SOLVERS[name](rtol=rtol, atol=atol)
+    params, opt_state, epoch, list_d, list_f = state
 
-def optx_loss(net, args):
-    """Loss in optimistix form fn(y, args) -> (value, aux). Lambdas are frozen."""
-    lambda_d, lambda_f, x_d, y_d, x_f, y_f, u_d = args
-    ld_w, ld = loss_df(net, x_d, y_d, u_d, lambda_d)
-    lp_w, lp = loss_ff(net, x_f, y_f, lambda_f)
-    return ld_w + lp_w, (ld, lp)
+    def total_loss(net, args):
+        
+        lambda_d, lambda_f, x_d, y_d, x_f, y_f, u_d = args
 
-def optx_args(params, x_d, y_d, x_f, y_f, u_d):
-    return (params['lambda_d'], params['lambda_f'], x_d, y_d, x_f, y_f, u_d)
+        ld_w, ld = loss_df(net, x_d, y_d, u_d, lambda_d)
+        lp_w, lp = loss_ff(net, x_f, y_f, lambda_f)
 
-def init_optx(optimizer, params, x_d, y_d, x_f, y_f, u_d):
-    args = optx_args(params, x_d, y_d, x_f, y_f, u_d)
-    f_struct, aux_struct = jax.eval_shape(lambda: optx_loss(params['net'], args))
-    return optimizer.init(optx_loss, params['net'], args, {},
-                          f_struct, aux_struct, frozenset())
+        jax.debug.print("ld={ld:.3e}  lp={lp:.3e}", ld=ld, lp=lp)
+        return ld_w + lp_w, (ld, lp)
 
-@eqx.filter_jit
-def step_optx(opt_state, params, x_d, y_d, x_f, y_f, u_d, optimizer):
+    args = (params['lambda_d'], params['lambda_f'], x_d, y_d, x_f, y_f, u_train)    
 
-    """One SSBFGS/SSBroyden iteration: minimise over network params, lambdas frozen.
+    sol = optx.minimise(total_loss, solver, y0=params['net'], args=args,
+                    has_aux=True, max_steps=nIter, throw=False)
+    
+    params['net'] = sol.value
 
-    Each call is one function evaluation / line-search trial. If the trial point
-    is rejected by the line search, the returned network is unchanged.
-    """
-    args = optx_args(params, x_d, y_d, x_f, y_f, u_d)
-    net, opt_state, _ = optimizer.step(optx_loss, params['net'], args, {},
-                                       opt_state, frozenset())
-    ld, lp = opt_state.aux                       # losses at the accepted point
-    return {**params, 'net': net}, opt_state, ld, lp
+    _, (ld, lp) = total_loss(sol.value, args)
+    list_d.append(ld); list_f.append(lp)
 
+    bfgs_steps =  sol.stats["num_steps"]
+    epoch + int(bfgs_steps)
+
+    print(f"BFGS Steps: {bfgs_steps}")
+    print(f"lp: {lp}, ld: {ld}")
+    print(sol.result)
+
+    return TrainOutput(params, opt_state, epoch, list_d, list_f)
 
 # ---------------------------------------------------------
 # Training function
 # ---------------------------------------------------------
 
-def train(x_d, y_d, x_f, y_f, u_train, optimizer, nIter=10000, state=None):
+def train_adam(x_d, y_d, x_f, y_f, u_train, lr_net, lr_lam, end_value, nIter):
     
-    use_lbfgs = optimizer[0] == 'lbfgs'
-    solver_name = optimizer[0]
-    use_optx = solver_name in OPTX_SOLVERS        # 'ssbfgs' or 'ssbroyden'
 
-    if use_lbfgs:
-        optimizer = make_lbfgs(memory_size=10)
-        step = step_lbfgs
-    elif use_optx:
-        optimizer = make_optx(solver_name)
-        step = step_optx
-    else:
-        optimizer = make_adam(lr_net=optimizer[1], lr_lam=optimizer[3], decay_steps=nIter, decay_rate= (optimizer[2]/optimizer[1]) )
-        step = step_adam
+    optimizer = make_adam(lr_net, lr_lam, end_value, decay_steps=nIter)
+
+    #---Initizialise weights---
     
-    if state is None:
-        
-        print("Overwrite Previous run:")
-        answer = input()
-        
-        if answer=="T":
-            key_net = random.PRNGKey(1234)
-            lambda_d, lambda_f = init_dynamic_weights(x_d.shape[0], x_f.shape[0])
-            params = {'net': init_network_params(layers, key_net),
-                  'lambda_d': lambda_d,
-                  'lambda_f': lambda_f}
-            opt_state = None 
-            start_epoch = 0
-            list_d, list_f = [], []
-        else:
-            
-            raise Exception("Restart aborted")
-        
-    else:
-        params, opt_state, start_epoch, list_d, list_f = state
+    
+    key_net = random.PRNGKey(1234)
 
-    # L-BFGS / SSBFGS / SSBroyden only optimise the network; Adam optimises network + lambdas.
-    # Re-initialise if there's no state yet, or if it came from another optimizer.
-    if use_optx:
-        fresh_state = init_optx(optimizer, params, x_d, y_d, x_f, y_f, u_train)
-    else:
-        fresh_state = optimizer.init(params['net'] if use_lbfgs else params)
+    lambda_d, lambda_f = init_dynamic_weights(x_d.shape[0], x_f.shape[0])
+    params = {'net': init_network_params(layers, key_net),
+            'lambda_d': lambda_d,
+            'lambda_f': lambda_f}
+    opt_state = optimizer.init(params)
+  
+    list_d, list_f = [], []
 
-    if tree_util.tree_structure(opt_state) != tree_util.tree_structure(fresh_state):
-        opt_state = fresh_state
+     #---Training loop---
 
-    epoch = start_epoch
-    pbar = trange(start_epoch, start_epoch + nIter)
+    epoch = 0
+
+    pbar = trange(nIter)
     for it in pbar:
 
-        params, opt_state, ld, lp = step(opt_state, params, x_d, y_d, x_f, y_f, u_train, optimizer)
+        params, opt_state, ld, lp = step_adam(opt_state, params, x_d, y_d, x_f, y_f, u_train, optimizer, it)
         epoch = it + 1
 
         list_d.append(ld)
         list_f.append(lp)
 
         pbar.set_postfix({'Loss (physics)': lp, 'Loss (data)': ld})
-
-        if use_optx and bool(opt_state.terminate):
-            pbar.write(f"{solver_name} converged at iteration {it}")
-            break
 
     return TrainOutput(params, opt_state, epoch, list_d, list_f)
 
@@ -636,7 +594,7 @@ if __name__ == "__main__":
     
     # Load data relative to this script's folder, independent of the working directory
     
-    data_dir = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else r"C:\Users\alexm\JAX\BlasiusBL"
+    data_dir = "../Data"
 
     u_data = np.loadtxt(os.path.join(data_dir, "sol_u.csv"), delimiter=",")[(int(cut*5000)):,:]
     v_data = np.loadtxt(os.path.join(data_dir, "sol_v.csv"), delimiter=",")[(int(cut*5000)):,:]
@@ -670,14 +628,14 @@ if __name__ == "__main__":
     uu2 = np.hstack((u_data[:,0:1], v_data[:, 0:1]))
 
     # -----------------------------------------------------
-    # Boundary Condition: y=0.2, u, v from Blasius data
+    # Boundary Condition: y=0.2, u, v from data
     # -----------------------------------------------------
 
     xx3 = np.hstack((X[:, -1:], Y[:, -1:]))
     uu3 = np.hstack((u_data[:, -1:], v_data[:, -1:]))
 
     # -----------------------------------------------------
-    # Outlet: x=1, u, v from Blasius data
+    # Outlet: x=1, u, v from data
     # -----------------------------------------------------
 
     xx4 = np.hstack((X[-1:, :].T, Y[-1:, :].T))
@@ -717,7 +675,7 @@ if __name__ == "__main__":
     
     s = lhs(2, samples=N_f)           # uniform in [0,1]^2
     
-    X_f_train = np.zeros((N_f,2), dtype='float32')
+    X_f_train = np.zeros((N_f,2), dtype='float64')
     
     p = 1.5
     
@@ -742,29 +700,19 @@ if __name__ == "__main__":
     
 
     #initialise network shape
-    layers = [2,32,32,32,32,32,32,32,32,3]
+    layers = [2,50,50,50,50,3]
 
-    
-    #out = train(x_d, y_d, x_f, y_f, u_train, optimizer =  ['adam', 5e-3, 5e-5, 1e-3], nIter=10000, state = None)   #start
-    
-
-    '''
-    #  out = train(x_d, y_d, x_f, y_f, u_train, optimizer =  ['adam', 5e-3, 5e-6, 1e-4], nIter=10000, state = None)   #start lr, end lr, adapt lr
-
-    #  out = train(x_d, y_d, x_f, y_f, u_train, optimizer=['ssbfgs'], nIter=1000, state=out)    #Example SSBFGS command
-
-    #  out = train(x_d, y_d, x_f, y_f, u_train, optimizer=['ssbroyden'], nIter=1000, state=out) #Example SSBroyden command
+    # %%
+    #Stage 1
+    out = train_adam(x_d, y_d, x_f, y_f, u_train, lr_net=1e-3, lr_lam=1e-4, end_value=1e-5, nIter=5000)
 
 
-    #  out = train(x_d, y_d, x_f, y_f, u_train, optimizer=['lbfgs'], nIter=1000, state=out)     #Example LBFGS command
-    
-    #Replace state to out (state=out) for continued training
-    '''
+    # %%
+    #Stage 2
+    out = train_optimistix(x_d, y_d, x_f, y_f, u_train, nIter=1000, state=out)
+
     
     # %%
-
     
-    
-    
-    #post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols=True, save=False)
+    post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols=True, save=False)
 # %%
