@@ -21,7 +21,7 @@ dx = 0.0002
 dy = 0.005
 Re = 1000
 
-x_lim, y_lim = [[0,1], [0,0.2]]   #Domain Limits
+x_lim, y_lim = [[0,1], [0,1]]   #Domain Limits
 
 Nx = int((x_lim[1] - x_lim[0]) / dx + 1)
 Ny = int((y_lim[1] - y_lim[0])/ dy + 1)

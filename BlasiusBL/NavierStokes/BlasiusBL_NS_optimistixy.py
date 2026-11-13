@@ -30,6 +30,10 @@ import pickle
 import os
 import optimistix as optx 
 import equinox as eqx
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+data_path = HERE.parent / "Data"
 
 jax.config.update("jax_enable_x64", True)
 
@@ -258,10 +262,9 @@ def loss_ff(params, x_f, y_f, lambda_f):
     loss_momv  = jnp.mean((lambda_f[1] * res2)**2)
     loss_cont = jnp.mean((lambda_f[2] * res3)**2)    
 
-    loss_press =  jnp.mean((p_x)**2) + jnp.mean((p_y)**2)
-    raw = jnp.mean(res1 ** 2) + jnp.mean(res2 ** 2) + jnp.mean(res3 ** 2) + loss_press                 
+    raw = jnp.mean(res1 ** 2) + jnp.mean(res2 ** 2) + jnp.mean(res3 ** 2)               
                                                          
-    return loss_momu + loss_momv + loss_cont + loss_press, raw
+    return loss_momu + loss_momv + loss_cont, raw
 
 
 # ---------------------------------------------------------
@@ -594,7 +597,7 @@ if __name__ == "__main__":
     
     # Load data relative to this script's folder, independent of the working directory
     
-    data_dir = "../Data"
+    data_dir = data_path
 
     u_data = np.loadtxt(os.path.join(data_dir, "sol_u.csv"), delimiter=",")[(int(cut*5000)):,:]
     v_data = np.loadtxt(os.path.join(data_dir, "sol_v.csv"), delimiter=",")[(int(cut*5000)):,:]
@@ -680,7 +683,7 @@ if __name__ == "__main__":
     p = 1.5
     
     X_f_train[:,0] = (s[:, 0])*(1-cut)+cut
-    X_f_train[:,1] = (s[:, 1]**p)*0.2 
+    X_f_train[:,1] = (s[:, 1]**p)*1.0 
 
     
     # Add known data points into collocation set
@@ -709,7 +712,7 @@ if __name__ == "__main__":
 
     # %%
     #Stage 2
-    out = train_optimistix(x_d, y_d, x_f, y_f, u_train, nIter=1000, state=out)
+    out = train_optimistix(x_d, y_d, x_f, y_f, u_train, nIter=5000, state=out)
 
     
     # %%
