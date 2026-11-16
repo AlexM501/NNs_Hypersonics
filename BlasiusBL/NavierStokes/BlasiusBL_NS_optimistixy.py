@@ -57,6 +57,7 @@ Re = 1000
 Nx = 200
 Ny = 100
 cut = 0.05 #removes the first "#" of the x-domain
+cuty = 0.5
 
 
 key = random.key(123)  # Random key with seed 1234
@@ -585,29 +586,27 @@ def load_state(path):
 if __name__ == "__main__":
     
     # Number of training points from data
-    N_u = 400
+    N_u = 800
     
     #since Nx > Ny need to artificially bias sampling towards freestream IC
-    
-    b_split = 0.1  #Max = Ny/N_u  Ny = 41
 
     # Number of collocation points for PDE residual
-    N_f = 1500
+    N_f = 3000
     
     
     # Load data relative to this script's folder, independent of the working directory
     
     data_dir = data_path
 
-    u_data = np.loadtxt(os.path.join(data_dir, "sol_u.csv"), delimiter=",")[(int(cut*5000)):,:]
-    v_data = np.loadtxt(os.path.join(data_dir, "sol_v.csv"), delimiter=",")[(int(cut*5000)):,:]
+    u_data = np.loadtxt(os.path.join(data_dir, "sol_u.csv"), delimiter=",")[(int(cut*5000)):,:int(cuty*200)]
+    v_data = np.loadtxt(os.path.join(data_dir, "sol_v.csv"), delimiter=",")[(int(cut*5000)):,:int(cuty*200)]
 
     v_data[:, -1] = v_data[:, -2]  
     
     #Domain of solution is [1,0.2]
     
     x = np.linspace(cut,1, u_data.shape[0])
-    y = np.linspace(0,0.2, u_data.shape[1])
+    y = np.linspace(0,cuty, u_data.shape[1])
     
     # Create meshgrid for full domain
     X, Y = np.meshgrid(x, y, indexing='ij')   
@@ -680,10 +679,10 @@ if __name__ == "__main__":
     
     X_f_train = np.zeros((N_f,2), dtype='float64')
     
-    p = 1.5
+    p = 2
     
     X_f_train[:,0] = (s[:, 0])*(1-cut)+cut
-    X_f_train[:,1] = (s[:, 1]**p)*1.0 
+    X_f_train[:,1] = (s[:, 1]**p)*cuty 
 
     
     # Add known data points into collocation set
@@ -707,15 +706,15 @@ if __name__ == "__main__":
 
     # %%
     #Stage 1
-    out = train_adam(x_d, y_d, x_f, y_f, u_train, lr_net=1e-3, lr_lam=1e-4, end_value=1e-5, nIter=5000)
+    out = train_adam(x_d, y_d, x_f, y_f, u_train, lr_net=1e-3, lr_lam=1e-4, end_value=1e-6, nIter=8000)
 
 
     # %%
     #Stage 2
-    out = train_optimistix(x_d, y_d, x_f, y_f, u_train, nIter=5000, state=out)
+    out = train_optimistix(x_d, y_d, x_f, y_f, u_train, nIter=20000, state=out)
 
     
     # %%
     
-    post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols=True, save=False)
+    post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols=True, save=True)
 # %%
