@@ -45,26 +45,29 @@ jax.config.update("jax_enable_x64", True)
 # u*v_x + v*v_y = -p_y + 1/Re * ( v_xx + v_yy)   v momentum
 
 # Boundary conditions  (in scaled variables)
-# Inlet  x=0.05   : blaisus profile             
-# Wall   y=0   : u = 0, v = 0              #no slip, no penetration
-# Top    y=0.2 : u, v from Blasius data    #freestream (v != 0 due to displacement)
-# Outlet x=1   : u, v from Blasius data
-# Pressure     : p(0, 0) = 0 at a single point only (gauge - p is defined up to a constant)
+# Inlet  v=0 u=1     
+# Symmetry  x<0   : V=0 du/dy = 0      
+# Wall      y=0   : u = 0, v = 0              #no slip, no penetration
+# Top       y=0.5 : du/dy = 0, P=0
+# Outlet    x=1   : P=0
 
 
-Re = 1000
+RE = 1000
 
-Nx = 200
-Ny = 100
-cut = 0.05 #removes the first "#" of the x-domain
-cuty = 0.5
+x_lim, y_lim = [-0.2,1], [0,0.5]   #Domain Limits
 
+NADAM = 30000
+NBROYDEN = 30000
+NDATA = 1000
+NCOLS = 6000
+N_CHUNKS = 15
 
 key = random.key(123)  # Random key with seed 1234
 key_test = random.split(key, 2)
 
 
 # %%
+#Function Def
 
 class TrainOutput(NamedTuple):
     params: list
@@ -118,15 +121,12 @@ def init_network_params(sizes, key):
         for m, n, k in zip(sizes[:-1], sizes[1:], keys)
     ]
 
-def init_dynamic_weights(N_d, N_f):
-    
-    # Boundary loss weights 
-    lambda_d = jnp.ones((N_d, 1)) 
+def init_dynamic_weights(N_f):
     
     # Residual loss weights
     lambda_f = jnp.ones((3, N_f))
     
-    return lambda_d, lambda_f
+    return lambda_f
 
 @jit
 def predict(params, X):
@@ -161,9 +161,43 @@ def net_u(params, x, y):
     """
     Predict the solution u(x,t) for one point.
     """
-    x_con = jnp.array([x, y])     # combine x and t into one input vector
+    x_con = jnp.array([x, y])     # combine x and y into one input vector
     y_pred = predict(params, x_con)
     return y_pred
+
+
+def boundary_points(ndata, x_lim, y_lim):
+
+    L = (x_lim[1] - x_lim[0] + y_lim[1] - y_lim[0])*2
+    dx = L/ndata
+
+    in_Y = jnp.arange(y_lim[0], y_lim[1] + dx, dx)
+    in_X = jnp.ones_like(in_Y)*x_lim[0]
+
+    inflow = jnp.stack([in_X, in_Y], axis=1)
+
+    top_X = jnp.arange(x_lim[0], x_lim[1]+dx, dx)
+    top_Y = jnp.ones_like(top_X)*y_lim[1]
+
+    top = jnp.stack([top_X, top_Y], axis=1)
+
+    out_Y = jnp.arange(y_lim[0], y_lim[1] + dx, dx)
+    out_X = jnp.ones_like(in_Y)*x_lim[1]
+    
+    outflow = jnp.stack([out_X, out_Y], axis=1)
+
+    wall_X = jnp.arange(0, x_lim[1] + dx, dx)
+    wall_Y = jnp.ones_like(wall_X)*0
+
+    wall = jnp.stack([wall_X, wall_Y], axis=1)
+
+    sym_X = jnp.arange(x_lim[0], 0, dx)
+    sym_Y = jnp.ones_like(sym_X)*0
+
+    sym = jnp.stack([sym_X, sym_Y], axis=1)
+
+    return inflow, sym, wall, top, outflow
+
 
 # ---------------------------------------------------------
 # Helper functions for gradient
@@ -185,24 +219,23 @@ def p_fn(params, x, y):
 # Calculate data loss (BCs and ICs)
 # ---------------------------------------------------------
 
-
 @jit
-def loss_df(params, x, y, u_train, lambda_d):
-    
-    # Apply net_u to all (x,y) points using vectorization
-    u_pred = vmap(net_u, (None, 0, 0))(params, x, y)[:, :2]
+def loss_df(params):
 
-    # Mean squared error
-    loss = jnp.mean(  (lambda_d * (u_pred - u_train) )** 2 )
-    raw  = jnp.mean(  (u_pred - u_train) ** 2 )
+    f = jax.vmap(net_u, in_axes=(None, 0, 0))
+    g = vmap(grad(u_fn,argnums=2), in_axes=(None, 0, 0))
 
-    p_ref1 = p_fn(params, 0.05, 0.0)   #gauge: p=0 at inlet
-    p_loss = p_ref1**2
+    q_in, q_sym, q_wall, q_top, q_out = (f(params, p[:, 0], p[:, 1]) for p in (IN_, SYM, WALL, TOP, OUTFLOW))
+    g_sym = g(params, SYM[:, 0], SYM[:, 1])     # du/dy
+    g_top = g(params, TOP[:, 0], TOP[:, 1])
 
-    #p_out = vmap(p_fn, (None, 0, 0))(params, xx4[:, 0], xx4[:, 1]) #p=0 at outlet
-    #p_loss = jnp.mean(p_out**2)
+    loss_bc = (jnp.mean((q_in[:, 0] - 1.0) ** 2 + q_in[:, 1] ** 2)
+         + jnp.mean(q_sym[:, 1] ** 2 + g_sym ** 2)
+         + jnp.mean(q_wall[:, 0] ** 2 + q_wall[:, 1] ** 2)
+         + jnp.mean(q_top[:, 2] ** 2 + g_top ** 2)
+         + jnp.mean(q_out[:, 2] ** 2))
 
-    return loss + p_loss, raw
+    return loss_bc
 
 # ---------------------------------------------------------
 # Physics loss: enforce eq.
@@ -255,8 +288,8 @@ def loss_ff(params, x_f, y_f, lambda_f):
     v_xx = vmap(v_xxf, in_axes=(None, 0, 0))(params, x_f, y_f)
     v_yy = vmap(v_yyf, in_axes=(None, 0, 0))(params, x_f, y_f)
 
-    res1 = u.flatten() * u_x + v.flatten()*u_y - (1/Re)*(u_xx + u_yy) + p_x
-    res2 = u.flatten() * v_x + v.flatten()*v_y - (1/Re)*(v_xx + v_yy) + p_y
+    res1 = u.flatten() * u_x + v.flatten()*u_y - (1/RE)*(u_xx + u_yy) + p_x
+    res2 = u.flatten() * v_x + v.flatten()*v_y - (1/RE)*(v_xx + v_yy) + p_y
     res3 = u_x + v_y  
 
     loss_momu  = jnp.mean((lambda_f[0] * res1)**2)
@@ -276,15 +309,14 @@ def predict_y(params, x, y):
     """
     Predict u(x,t) for a full set of test points.
     """
-    y_pred = vmap(net_u, (None, 0, 0))(params, x, y)
+    u_pred = vmap(net_u, (None, 0, 0))(params, x, y)
     
-    return y_pred
+    return u_pred
 
 def make_adam(lr_net, lr_lam, end_value, decay_steps):
 
     def labels(params):
         return {'net': tree_util.tree_map(lambda _: 'net', params['net']),
-                'lambda_d': 'lam',
                 'lambda_f': 'lam'}
 
     # lr(step) = lr_net * decay_rate ** (step / decay_steps)
@@ -304,20 +336,20 @@ def make_adam(lr_net, lr_lam, end_value, decay_steps):
 # One adam optimizer step
 # ---------------------------------------------------------
 @partial(jit, static_argnames='optimizer')
-def step_adam(opt_state, params, x_d, y_d, x_f, y_f, u_d, optimizer, it):
+def step_adam(opt_state, params, x_f, y_f, optimizer, it):
     
     """One SA-PINN step: minimise over network params, maximise over lambdas."""
 
     def total_loss(params, it):
-        a = 2000
+        a = 1000
         b = jnp.exp(-a/it)
 
         bias_f = b / (1 + b)    #slowly adds in physics
         bias_d = 1 / (1 + b)
         
-        ld_w, ld = loss_df(params['net'], x_d, y_d, u_d, params['lambda_d'])
+        ld = loss_df(params['net'])
         lp_w, lp = loss_ff(params['net'], x_f, y_f, params['lambda_f'])
-        return ld_w*bias_d + lp_w*bias_f, (ld, lp)                # (value to differentiate, aux)
+        return ld*bias_d + lp_w*bias_f, (ld, lp)                # (value to differentiate, aux)
 
     (_, (ld, lp)), grads = value_and_grad(total_loss, has_aux=True)(params, it)  #pass unweighted loss
     updates, opt_state = optimizer.update(grads, opt_state, params)
@@ -350,41 +382,48 @@ class BFGSBacktracking(optx.AbstractSSBFGS):
         self.verbose = optx.BFGS(rtol=rtol, atol=atol, verbose=verbose).verbose
 
 
-def train_optimistix(x_d, y_d, x_f, y_f, u_train, nIter, state):
+
+
+
+def train_optimistix(x_f, y_f, nIter, state):
 
     solver = BFGSBacktracking(rtol=1e-14, atol=1e-14, verbose=False)
-    #solver = BFGSTrustRegion(rtol=1e-10, atol=1e-10, verbose=["loss"])
     
     solver = optx.BestSoFarMinimiser(solver)
 
     params, opt_state, epoch, list_d, list_f = state
+    list_d, list_f = list(list_d), list(list_f)   # copy so the Adam history isn't modified in place
 
-    def total_loss(net, args):
+    def total_loss(params, args):
         
-        lambda_d, lambda_f, x_d, y_d, x_f, y_f, u_d = args
+        lambda_f, x_f, y_f = args
 
-        ld_w, ld = loss_df(net, x_d, y_d, u_d, lambda_d)
-        lp_w, lp = loss_ff(net, x_f, y_f, lambda_f)
+        ld = loss_df(params)
+        _, lp = loss_ff(params, x_f, y_f, lambda_f)
 
-        jax.debug.print("ld={ld:.3e}  lp={lp:.3e}", ld=ld, lp=lp)
-        return ld_w + lp_w, (ld, lp)
+        return ld + lp, (ld, lp)
 
-    args = (params['lambda_d'], params['lambda_f'], x_d, y_d, x_f, y_f, u_train)    
+    args = (params['lambda_f'], x_f, y_f)  
 
-    sol = optx.minimise(total_loss, solver, y0=params['net'], args=args,
-                    has_aux=True, max_steps=nIter, throw=False)
-    
-    params['net'] = sol.value
+    for c in range(N_CHUNKS):      # chunks only to print progress; each restarts the Hessian approx.
+            sol = optx.minimise(total_loss, solver, y0=params['net'], args=args,
+                    has_aux=True, max_steps=nIter//N_CHUNKS, throw=False)
+            params['net'] = sol.value
+            _, (ld, lp) = total_loss(sol.value, args)
+           
 
-    _, (ld, lp) = total_loss(sol.value, args)
-    list_d.append(ld); list_f.append(lp)
+            print(f"  ssbroyden {c + 1:3d}/{N_CHUNKS}  steps {int(sol.stats['num_steps']):5d}"
+                  f"  loss p{float(lp):.3e} loss d{float(ld):.3e}")
 
-    bfgs_steps =  sol.stats["num_steps"]
-    epoch + int(bfgs_steps)
+            steps = int(sol.stats['num_steps'])
+            epoch += steps
 
-    print(f"BFGS Steps: {bfgs_steps}")
-    print(f"lp: {lp}, ld: {ld}")
-    print(sol.result)
+            list_d.extend([ld] * steps)
+            list_f.extend([lp] * steps)
+
+            if sol.result == optx.RESULTS.successful:
+                print("  converged")
+                break  
 
     return TrainOutput(params, opt_state, epoch, list_d, list_f)
 
@@ -392,19 +431,17 @@ def train_optimistix(x_d, y_d, x_f, y_f, u_train, nIter, state):
 # Training function
 # ---------------------------------------------------------
 
-def train_adam(x_d, y_d, x_f, y_f, u_train, lr_net, lr_lam, end_value, nIter):
+def train_adam(x_f, y_f, lr_net, lr_lam, end_value, nIter):
     
 
     optimizer = make_adam(lr_net, lr_lam, end_value, decay_steps=nIter)
 
     #---Initizialise weights---
     
-    
     key_net = random.PRNGKey(1234)
 
-    lambda_d, lambda_f = init_dynamic_weights(x_d.shape[0], x_f.shape[0])
+    lambda_f = init_dynamic_weights(NCOLS)
     params = {'net': init_network_params(layers, key_net),
-            'lambda_d': lambda_d,
             'lambda_f': lambda_f}
     opt_state = optimizer.init(params)
   
@@ -417,7 +454,7 @@ def train_adam(x_d, y_d, x_f, y_f, u_train, lr_net, lr_lam, end_value, nIter):
     pbar = trange(nIter)
     for it in pbar:
 
-        params, opt_state, ld, lp = step_adam(opt_state, params, x_d, y_d, x_f, y_f, u_train, optimizer, it)
+        params, opt_state, ld, lp = step_adam(opt_state, params, x_f, y_f, optimizer, it)
         epoch = it + 1
 
         list_d.append(ld)
@@ -431,17 +468,13 @@ def train_adam(x_d, y_d, x_f, y_f, u_train, lr_net, lr_lam, end_value, nIter):
 # Post-processing
 # ---------------------------------------------------------
 
-def skin_cf(params, X):
-    
-    u_yf = grad(u_fn,argnums=2)
-    
-    cf = np.zeros(X[:,0].shape, dtype='float32') 
-        
-    cf = (2/Re)*vmap(u_yf, in_axes=(None, 0, None))(params, X[:,0], 0. )
-    
-    return cf
+def skin_cf(params, x):
+    """Skin friction cf = (2/Re) du/dy at the wall (y = 0), for 1D wall x-coordinates."""
+    u_yf = grad(u_fn, argnums=2)
+    return (2/RE)*vmap(u_yf, in_axes=(None, 0, None))(params, x, 0.)
 
-def post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols, save):
+
+def post_process(out, x_star, y_star, u_star, X, Y, plotcols, save):
     
     u_pred = predict_y(out.params['net'], x_star, y_star)
         
@@ -453,12 +486,8 @@ def post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols, save):
     print('Error u: %e' % (err_u))
     print('Error v: %e' % (err_v)) 
     
-    # err_cf = jnp.linalg.norm( skin_cf(out.params['net'], X) - 0.664/(np.sqrt(Re*X)), axis=0 
-    #                          / jnp.linalg.norm( 0.664/(np.sqrt(Re*X))), axis=0    )
-    
-    #print('Error cf: %e' % (err_v)) 
      
-    epochs = range(len(out.loss_f))
+    epochs = jnp.arange(out.epoch)
     
     u_ = u_star[:, 0].reshape(X.shape)
     v_ = u_star[:, 1].reshape(X.shape)
@@ -485,9 +514,9 @@ def post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols, save):
     cf = plt.contourf(X, Y, u_pred_grid, cmap='inferno', levels=np.linspace(0, jnp.max(u_pred_grid), 101))
     plt.colorbar(cf, label="u")              # attach to the filled plot explicitly
     
-    cs_n = plt.contour(X, Y, u_pred_grid, levels=[0.99], colors="black", linewidths=1, linestyles="--",label='ML δ(99)')
-    cs_n = plt.contour(X, Y, u_, levels=[0.99], colors="blue", linewidths=1, linestyles="--",label='Numerical δ(99)')
-    cs_99 = plt.plot(X, 5 * np.sqrt(X / Re), "r-", lw=1, label="Blasius δ = 5√(x/Re)")
+    cs_n = plt.contour(X, Y, u_pred_grid, levels=[0.99], colors="black", linewidths=1, linestyles="--")
+    cs_n = plt.contour(X, Y, u_, levels=[0.99], colors="blue", linewidths=1, linestyles="--")
+    cs_99 = plt.plot(X, 5 * np.sqrt(X / RE), "r-", lw=1, label="Blasius δ = 5√(x/Re)")
 
     legend_lines = [
         Line2D([0], [0], color="black", lw=1, linestyle="--",
@@ -509,10 +538,8 @@ def post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols, save):
     plt.xlabel('X') 
     plt.show()
     
-    num = 11
-    slices = np.linspace(cut, 1, num)    
-        
-    dx = 0.0002
+    num = 10
+    slices = np.linspace(0, x_lim[1], num)    
     
     plt.figure(5)
     plt.title('Error')
@@ -524,28 +551,33 @@ def post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols, save):
     plt.ylabel('Y') 
     plt.xlabel('X') 
     
-
+    dx = X[:,0][1] - X[:,0][0]
     
     plt.figure(3)
-    for i, x in enumerate(slices):
+    for i, xs in enumerate(slices):     # 'xs' so the grid array isn't overwritten
+
 
         plt.subplot(1, num,i+1)
-        plt.title(f'x = {x}')
+        plt.title(f'x = {xs:.2f}')
         plt.xlabel('u')
         if i == 0:
             plt.ylabel('y')   # label only the first (leftmost) profile
-        plt.plot(u_pred_grid[ int((x-cut)/dx)], y,label="ML Pred")   #hard coded since dx is known
-        plt.plot(u_[ int((x-cut)/dx)], y,label='Exact')   #hard coded since dx is known
+        plt.plot(u_pred_grid[ int((xs-x_lim[0])/dx)], y,label="ML Pred")
+        plt.plot(u_[ int((xs-x_lim[0])/dx)], y,label='Exact')
     plt.legend(['ML Pred', 'Exact'])
-    
+
     plt.figure(4)
     plt.title("skin friction")
-    
-    plt.plot(X, 0.664/(np.sqrt(Re*X)))
-    plt.plot(X, skin_cf(out.params['net'], X) )
+
+    x_grid = X[:, 0]                    # 1D x coordinates of the grid
+    idx_ = round( (0-x_lim[0]) / dx)    # index of the leading edge (x = 0)
+    x_wall = x_grid[idx_+1:]            # plate only, skip x = 0 (singular)
+
+    plt.plot(x_wall, skin_cf(out.params['net'], x_wall), label='ML Pred')
+    plt.plot(x_wall, 0.664/(np.sqrt(RE*x_wall)), label='Exact')
     plt.xlabel('x')
     plt.ylabel('cf')
-    plt.legend(['ML Pred', 'Exact'])
+    plt.legend()
 
     # Pressure field: for Blasius flow expect p ~ 0 away from the leading edge
     plt.figure(6)
@@ -571,10 +603,13 @@ def save_state(path, out):
     }
     state = tree_util.tree_map(
         lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, state)
+    path = HERE / path              # relative paths resolve to this script's folder
     with open(path, 'wb') as f:    #write binary file
         pickle.dump(state, f)
+    print(f"Saved state to {path}")
 
 def load_state(path):
+    path = HERE / path              # same folder as save_state
     with open(path, 'rb') as f:     #read binary file
         state = pickle.load(f)
     return TrainOutput(**state) 
@@ -585,28 +620,17 @@ def load_state(path):
 #Main training script
 if __name__ == "__main__":
     
-    # Number of training points from data
-    N_u = 800
-    
-    #since Nx > Ny need to artificially bias sampling towards freestream IC
-
-    # Number of collocation points for PDE residual
-    N_f = 3000
-    
-    
     # Load data relative to this script's folder, independent of the working directory
     
     data_dir = data_path
 
-    u_data = np.loadtxt(os.path.join(data_dir, "sol_u.csv"), delimiter=",")[(int(cut*5000)):,:int(cuty*200)]
-    v_data = np.loadtxt(os.path.join(data_dir, "sol_v.csv"), delimiter=",")[(int(cut*5000)):,:int(cuty*200)]
-
-    v_data[:, -1] = v_data[:, -2]  
+    u_data = np.loadtxt(os.path.join(data_dir, "sol_u.csv"), delimiter=",")
+    v_data = np.loadtxt(os.path.join(data_dir, "sol_v.csv"), delimiter=",")
     
     #Domain of solution is [1,0.2]
     
-    x = np.linspace(cut,1, u_data.shape[0])
-    y = np.linspace(0,cuty, u_data.shape[1])
+    x = np.linspace(x_lim[0],x_lim[1], u_data.shape[0])
+    y = np.linspace(y_lim[0],y_lim[1], u_data.shape[1])
     
     # Create meshgrid for full domain
     X, Y = np.meshgrid(x, y, indexing='ij')   
@@ -614,83 +638,21 @@ if __name__ == "__main__":
     # Flatten coordinates into test points
     X_star = np.hstack((X.flatten()[:,None], Y.flatten()[:,None]))
     u_star = np.stack((u_data.flatten(), v_data.flatten()), axis=1)
-    
-    # -----------------------------------------------------
-    # Initial condition: x=0, u = 1, v = 0
-    # -----------------------------------------------------
-    
-    xx1 = np.hstack((X[0:1, :].T, Y[0:1, :].T))
-    uu1 = np.hstack((u_data[0:1,:].T, v_data[0:1, :].T))
-    
-    # -----------------------------------------------------
-    # Boundary Condition: y=0, u = 0, v = 0
-    # -----------------------------------------------------
-    
-    xx2 = np.hstack((X[:, 0:1], Y[:, 0:1]))
-    uu2 = np.hstack((u_data[:,0:1], v_data[:, 0:1]))
 
-    # -----------------------------------------------------
-    # Boundary Condition: y=0.2, u, v from data
-    # -----------------------------------------------------
+    # Create Boundary points
 
-    xx3 = np.hstack((X[:, -1:], Y[:, -1:]))
-    uu3 = np.hstack((u_data[:, -1:], v_data[:, -1:]))
-
-    # -----------------------------------------------------
-    # Outlet: x=1, u, v from data
-    # -----------------------------------------------------
-
-    xx4 = np.hstack((X[-1:, :].T, Y[-1:, :].T))
-    uu4 = np.hstack((u_data[-1:, :].T, v_data[-1:, :].T))
-
-    # Inlet and outlet are short (41 points each), so cap them
-    n1 = min(int(N_u*0.25), xx1.shape[0])     # inlet
-    n4 = min(int(N_u*0.25), xx4.shape[0])     # outlet
-
-    # Split the remainder between wall and top
-    n_rem = N_u - n1 - n4
-    n2 = int(n_rem*0.7)                       # wall
-    n3 = n_rem - n2                           # top: whatever is left
-
-    idx1 = np.random.choice(xx1.shape[0], n1, replace=False)
-    idx2 = np.random.choice(xx2.shape[0], n2, replace=False)
-    idx3 = np.random.choice(xx3.shape[0], n3, replace=False)
-    idx4 = np.random.choice(xx4.shape[0], n4, replace=False)
-    
-    xx1 = xx1[idx1, :]
-    xx2 = xx2[idx2, :]
-    xx3 = xx3[idx3, :]
-    xx4 = xx4[idx4, :]
-    
-    # Stack all known points together
-    X_u_train = np.vstack([xx1, xx2, xx3, xx4])
-    
-    uu1 = uu1[idx1, :]
-    uu2 = uu2[idx2, :]
-    uu3 = uu3[idx3, :]
-    uu4 = uu4[idx4, :]
-    
-    # Stack all exact values for known points
-    u_train = np.vstack([uu1, uu2, uu3, uu4])
+    IN_ , SYM, WALL, TOP, OUTFLOW = boundary_points(NDATA, x_lim, y_lim)
     
     # Generate collocation points using Latin Hypercube Sampling
     
-    s = lhs(2, samples=N_f)           # uniform in [0,1]^2
+    s = lhs(2, samples=NCOLS)           # uniform in [0,1]^2
     
-    X_f_train = np.zeros((N_f,2), dtype='float64')
+    X_f_train = np.zeros((NCOLS,2), dtype='float64')
     
-    p = 2
+    p = 2 # clustered toward the wall
     
-    X_f_train[:,0] = (s[:, 0])*(1-cut)+cut
-    X_f_train[:,1] = (s[:, 1]**p)*cuty 
-
-    
-    # Add known data points into collocation set
-    X_f_train = np.vstack((X_f_train, X_u_train))
-    
-    # Separate x and y for data points
-    x_d = X_u_train[:, 0]
-    y_d = X_u_train[:, 1]
+    X_f_train[:,0] = (s[:, 0])*(x_lim[1]-x_lim[0]) + x_lim[0]
+    X_f_train[:,1] = (s[:, 1]**p)*(y_lim[1]-y_lim[0]) + y_lim[0]
 
     # Separate x and y for collocation points
     x_f = X_f_train[:, 0]
@@ -702,19 +664,20 @@ if __name__ == "__main__":
     
 
     #initialise network shape
-    layers = [2,50,50,50,50,3]
+    layers = [2, 50, 50, 50, 50, 3]
 
     # %%
     #Stage 1
-    out = train_adam(x_d, y_d, x_f, y_f, u_train, lr_net=1e-3, lr_lam=1e-4, end_value=1e-6, nIter=8000)
+    out = train_adam(x_f, y_f, lr_net=5e-4, lr_lam=1e-5, end_value=1e-6, nIter=NADAM)
 
 
     # %%
     #Stage 2
-    out = train_optimistix(x_d, y_d, x_f, y_f, u_train, nIter=20000, state=out)
+    out = train_optimistix(x_f, y_f, nIter=NBROYDEN, state=out)
 
     
     # %%
     
-    post_process(out, x_star, y_star, u_star, X, Y, cut, plotcols=True, save=True)
+    post_process(out, x_star, y_star, u_star, X, Y, plotcols=False, save=True)
+
 # %%

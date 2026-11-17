@@ -14,6 +14,7 @@ import matplotlib
 import numpy as np
 from tqdm import trange
 from matplotlib.lines import Line2D
+from pathlib import Path
 
 #Number of grid points in each direction
 
@@ -21,10 +22,10 @@ dx = 0.0002
 dy = 0.005
 Re = 1000
 
-x_lim, y_lim = [[0,1], [0,1]]   #Domain Limits
+x_lim, y_lim = [[-0.2,1], [0,0.5]]   #Domain Limits
 
-Nx = int((x_lim[1] - x_lim[0]) / dx + 1)
-Ny = int((y_lim[1] - y_lim[0])/ dy + 1)
+Nx = int(round((x_lim[1] - x_lim[0]) / dx + 1, 0))
+Ny = int(round((y_lim[1] - y_lim[0])/ dy + 1, 0))
 
 x = np.linspace(x_lim[0], x_lim[1], Nx) #create array of x coordinates
 y = np.linspace(y_lim[0], y_lim[1], Ny) #create array of y coordinates
@@ -115,10 +116,11 @@ plt.show()
 plt.ylabel('Y') 
 plt.xlabel('X') 
 
-#np.savetxt("sol5.csv", sol[0, int(0.05//dx)], delimiter=",")
 
-np.savetxt("sol_u.csv", sol[0], delimiter=",")
-np.savetxt("sol_v.csv", sol[1], delimiter=",")
+out_dir = Path(__file__).resolve().parent   # save next to this script, not in the working directory
+np.savetxt(out_dir / "sol_u.csv", sol[0], delimiter=",")
+np.savetxt(out_dir / "sol_v.csv", sol[1], delimiter=",")
+print(f"Saved to {out_dir}")
 
 plt.figure(2)
 plt.title('Skin friction coefficient')
@@ -139,5 +141,4 @@ plt.ylabel('Y')
 plt.xlabel('X') 
 plt.show()
 
-sol[1,0,:]
 
