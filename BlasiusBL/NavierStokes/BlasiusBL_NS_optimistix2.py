@@ -424,7 +424,9 @@ def train_optimistix(x_f, y_f, nIter, state):
 
         return ld + lp, (ld, lp)
 
-    args = (params['lambda_f'], x_f, y_f)  
+    # SA weights are unused 
+    lambda_f = jnp.ones((3, x_f.shape[0]))
+    args = (lambda_f, x_f, y_f)
 
     for c in range(N_CHUNKS):      # chunks only to print progress; each restarts the Hessian approx.
             sol = optx.minimise(total_loss, solver, y0=params['net'], args=args,
@@ -464,7 +466,7 @@ def train_adam(x_f, y_f, lr_net, lr_lam, end_value, nIter):
     
     key_net = random.PRNGKey(1234)
 
-    lambda_f = init_dynamic_weights(NCOLS)
+    lambda_f = init_dynamic_weights(N_IN_ADAM)
     params = {'net': init_network_params(layers, key_net),
             'lambda_f': lambda_f}
     opt_state = optimizer.init(params)

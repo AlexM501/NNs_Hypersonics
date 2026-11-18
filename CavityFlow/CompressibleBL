@@ -5,7 +5,7 @@ import optax
 import optimistix as optx
 
 # ---------------------------------------------------------------- physics
-GAMMA, PR, MA, RE = 1.4, 0.72, 0.1, 100.0
+GAMMA, PR, MA, RE = 1.4, 0.72, 0.1, 1000
 MU = 1.0 / RE
 RHO0 = 1.0
 P0 = RHO0 / (MA**2 * GAMMA)     # 71.43
@@ -13,13 +13,7 @@ T0 = P0 / RHO0
 
 
 jax.config.update("jax_enable_x64", True)   
-
-# ---------------------------------------------------------------- physics
-GAMMA, PR, MA, RE = 1.4, 0.72, 0.1, 100.0
-MU = 1.0 / RE
-RHO0 = 1.0
-P0 = RHO0 / (MA**2 * GAMMA)     # 71.43
-T0 = P0 / RHO0                  
+        
 
 # ---------------------------------------------------------------- network
 def init_params(key, sizes):
@@ -80,3 +74,43 @@ def residual(params, mu, xy):
     """div(F) at one point via autodiff of the flux. Shape (4,)."""
     J = jax.jacfwd(fluxes, argnums=2)(params, mu, xy)   # J[d, k, j] = dF_{d,k}/dx_j
     return J[0, :, 0] + J[1, :, 1]
+
+def boundary_points(ndata, X_LIM, Y_LIM):
+
+    x0 = X_LIM[0]
+    x1 = X_LIM[1]
+    y0 = Y_LIM[0]
+    y1 = Y_LIM[1]
+    
+    # Create evenly spaced points around boundary
+    n_inlet = round(NDATA*0.5*( (y1 - y0) / (x1 - x0 + y1 - y0)))
+    n_top = round(NDATA*0.5*( (x1 - x0) / (x1 - x0 + y1 - y0)))
+    n_wall = round(n_top*x1 / (x1 - x0))
+    n_sym = round(n_top* (0-x0 )/ (x1 - x0))
+
+    in_Y = jnp.linspace(y0, y1, n_inlet, endpoint=True)
+    in_X = jnp.ones_like(in_Y)*x0
+
+    inflow = jnp.stack([in_X, in_Y], axis=1)
+
+    top_X = jnp.linspace(x0, x1, n_top, endpoint=True)
+    top_Y = jnp.ones_like(top_X)*y1
+
+    top = jnp.stack([top_X, top_Y], axis=1)
+
+    out_Y = jnp.linspace(y0, y1, n_inlet, endpoint=True)
+    out_X = jnp.ones_like(in_Y)*x1
+    
+    outflow = jnp.stack([out_X, out_Y], axis=1)
+
+    wall_X = jnp.linspace(0, x1, n_wall, endpoint=True)
+    wall_Y = jnp.ones_like(wall_X)*0
+
+    wall = jnp.stack([wall_X, wall_Y], axis=1)
+
+    sym_X = jnp.linspace(x0, 0, n_sym, endpoint=False)
+    sym_Y = jnp.ones_like(sym_X)*0
+
+    sym = jnp.stack([sym_X, sym_Y], axis=1)
+
+    return inflow, sym, wall, top, outflow
