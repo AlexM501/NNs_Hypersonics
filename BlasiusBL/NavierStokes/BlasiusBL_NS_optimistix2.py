@@ -57,13 +57,13 @@ jax.config.update("jax_enable_x64", True)
 
 RE = 1000
 
-x_lim, y_lim = [-0.2,1], [0,0.5]   #Domain Limits
+x_lim, y_lim = [-0.2,1], [0,0.4]   #Domain Limits
 
 NADAM = 30000
 NBROYDEN = 60000
 NDATA = 1000
 NCOLS = 10000
-N_CHUNKS = 15
+N_CHUNKS = 30
 
 key = random.key(123)  # Random key with seed 1234
 key_test = random.split(key, 2)
@@ -638,13 +638,11 @@ def save_state(path, out):
     }
     state = tree_util.tree_map(
         lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, state)
-    path = OUT_DIR / path           # relative paths resolve to the output folder
     with open(path, 'wb') as f:    #write binary file
         pickle.dump(state, f)
     print(f"Saved state to {path}")
 
 def load_state(path):
-    path = OUT_DIR / path           # same folder as save_state
     with open(path, 'rb') as f:     #read binary file
         state = pickle.load(f)
     return TrainOutput(**state) 
