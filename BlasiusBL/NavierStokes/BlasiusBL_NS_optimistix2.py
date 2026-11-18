@@ -13,6 +13,7 @@ Created on Fri Oct 16 15:17:24 2026
 """
 
 # %%
+"""Imports"""
 
 import jax.numpy as jnp
 import jax
@@ -33,7 +34,9 @@ import equinox as eqx
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-data_path = HERE.parent / "Data"
+
+# Input data: read from the repo.
+data_path = Path(os.environ.get("BLASIUS_DATA_DIR", HERE.parent / "Data"))
 
 jax.config.update("jax_enable_x64", True)
 
@@ -57,9 +60,9 @@ RE = 1000
 x_lim, y_lim = [-0.2,1], [0,0.5]   #Domain Limits
 
 NADAM = 30000
-NBROYDEN = 30000
+NBROYDEN = 60000
 NDATA = 1000
-NCOLS = 6000
+NCOLS = 10000
 N_CHUNKS = 15
 
 key = random.key(123)  # Random key with seed 1234
@@ -67,7 +70,7 @@ key_test = random.split(key, 2)
 
 
 # %%
-#Function Def
+"""Function Def"""
 
 class TrainOutput(NamedTuple):
     params: list
@@ -168,30 +171,38 @@ def net_u(params, x, y):
 
 def boundary_points(ndata, x_lim, y_lim):
 
-    L = (x_lim[1] - x_lim[0] + y_lim[1] - y_lim[0])*2
-    dx = L/ndata
+    x0 = x_lim[0]
+    x1 = x_lim[1]
+    y0 = y_lim[0]
+    y1 = y_lim[1]
+    
+    # Create evenly spaced points around boundary
+    n_inlet = round(NDATA*0.5*( (y1 - y0) / (x1 - x0 + y1 - y0)))
+    n_top = round(NDATA*0.5*( (x1 - x0) / (x1 - x0 + y1 - y0)))
+    n_wall = round(n_top*x1 / (x1 - x0))
+    n_sym = round(n_top* (0-x0 )/ (x1 - x0))
 
-    in_Y = jnp.arange(y_lim[0], y_lim[1] + dx, dx)
-    in_X = jnp.ones_like(in_Y)*x_lim[0]
+    in_Y = jnp.linspace(y0, y1, n_inlet, endpoint=True)
+    in_X = jnp.ones_like(in_Y)*x0
 
     inflow = jnp.stack([in_X, in_Y], axis=1)
 
-    top_X = jnp.arange(x_lim[0], x_lim[1]+dx, dx)
-    top_Y = jnp.ones_like(top_X)*y_lim[1]
+    top_X = jnp.linspace(x0, x1, n_top, endpoint=True)
+    top_Y = jnp.ones_like(top_X)*y1
 
     top = jnp.stack([top_X, top_Y], axis=1)
 
-    out_Y = jnp.arange(y_lim[0], y_lim[1] + dx, dx)
-    out_X = jnp.ones_like(in_Y)*x_lim[1]
+    out_Y = jnp.linspace(y0, y1, n_inlet, endpoint=True)
+    out_X = jnp.ones_like(in_Y)*x1
     
     outflow = jnp.stack([out_X, out_Y], axis=1)
 
-    wall_X = jnp.arange(0, x_lim[1] + dx, dx)
+    wall_X = jnp.linspace(0, x1, n_wall, endpoint=True)
     wall_Y = jnp.ones_like(wall_X)*0
 
     wall = jnp.stack([wall_X, wall_Y], axis=1)
 
-    sym_X = jnp.arange(x_lim[0], 0, dx)
+    sym_X = jnp.linspace(x0, 0, n_sym, endpoint=False)
     sym_Y = jnp.ones_like(sym_X)*0
 
     sym = jnp.stack([sym_X, sym_Y], axis=1)
@@ -474,7 +485,16 @@ def skin_cf(params, x):
     return (2/RE)*vmap(u_yf, in_axes=(None, 0, None))(params, x, 0.)
 
 
-def post_process(out, x_star, y_star, u_star, X, Y, plotcols, save):
+PLOT_DIR = HERE / "plots"
+
+def save_fig(name, dpi=200):
+    """Save the current figure next to this script, then close it so nothing blocks."""
+    PLOT_DIR.mkdir(parents=True, exist_ok=True)
+    plt.savefig(PLOT_DIR / name, dpi=dpi, bbox_inches="tight")
+    plt.close()
+
+
+def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
     
     u_pred = predict_y(out.params['net'], x_star, y_star)
         
@@ -493,11 +513,11 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols, save):
     v_ = u_star[:, 1].reshape(X.shape)
     
     u_pred_grid = u_pred[:, 0].reshape(X.shape)
-    error_grid =   jnp.sqrt((u_star[:, 0].reshape(X.shape) - u_pred_grid)**2)
-    
-    
     v_pred_grid = u_pred[:, 1].reshape(X.shape)
     p_pred_grid = u_pred[:, 2].reshape(X.shape)
+
+    u_error_grid =   jnp.sqrt((u_star[:, 0].reshape(X.shape) - u_pred_grid)**2)
+    v_error_grid =   jnp.sqrt((u_star[:, 1].reshape(X.shape) - v_pred_grid)**2)
     
     plt.figure(1)
     plt.plot(epochs, out.loss_d)
@@ -507,7 +527,7 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols, save):
     plt.yscale('log')
     plt.xlabel('Epoch') 
     plt.legend(['Data_loss','Physics_loss',], loc='lower left') 
-    plt.show()
+    save_fig("ModelPerformance.png")
     
     plt.figure(2)
     plt.title('Predicted u')
@@ -528,32 +548,46 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols, save):
     ]
 
     plt.legend(handles=legend_lines)
-    
     if plotcols==True:
+
+        Bpoints = jnp.vstack([IN_ , SYM, WALL, TOP, OUTFLOW])
         
         plt.plot(X_f_train[:,0],X_f_train[:,1],"kx", lw=1)
-        plt.plot(X_u_train[:,0],X_u_train[:,1],"bx", lw=1)
-
+        plt.plot(Bpoints[:,0], Bpoints[:,1],"bx", lw=1)
     plt.ylabel('Y') 
     plt.xlabel('X') 
-    plt.show()
+    save_fig("U_field.png")
+
+    plt.figure(3)
+    plt.title('Predicted v')
+    cf2 = plt.contourf(X, Y, v_pred_grid, cmap='inferno', levels=np.linspace(0, jnp.max(v_pred_grid), 101))
+    plt.colorbar(cf2, label="v") 
+    plt.ylabel('Y') 
+    plt.xlabel('X') 
+    save_fig("V_field.png")
     
     num = 10
     slices = np.linspace(0, x_lim[1], num)    
     
-    plt.figure(5)
-    plt.title('Error')
-    cf = plt.contourf(X, Y, error_grid, cmap='inferno', levels=np.linspace(jnp.min(error_grid), jnp.max(error_grid), 101))
-    plt.colorbar(cf, label="u")              # attach to the filled plot explicitly
-
-    plt.legend(handles=legend_lines)
-    plt.show()
+    plt.figure(4)
+    plt.title('U_Error')
+    cf = plt.contourf(X, Y, u_error_grid, cmap='inferno', levels=np.linspace(jnp.min(u_error_grid), jnp.max(u_error_grid), 101))
+    plt.colorbar(cf, label="u-upred")              # attach to the filled plot explicitly
     plt.ylabel('Y') 
     plt.xlabel('X') 
+    save_fig("U_error.png")
+
+    plt.figure(5)
+    plt.title('V_Error')
+    cf = plt.contourf(X, Y, v_error_grid, cmap='inferno', levels=np.linspace(jnp.min(v_error_grid), jnp.max(v_error_grid), 101))
+    plt.colorbar(cf, label="v-vpred")              # attach to the filled plot explicitly
+    plt.ylabel('Y') 
+    plt.xlabel('X') 
+    save_fig("V_error.png")
     
     dx = X[:,0][1] - X[:,0][0]
     
-    plt.figure(3)
+    plt.figure(6, figsize=(2*num, 4))   # wide enough for 'num' side-by-side profiles
     for i, xs in enumerate(slices):     # 'xs' so the grid array isn't overwritten
 
 
@@ -565,8 +599,10 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols, save):
         plt.plot(u_pred_grid[ int((xs-x_lim[0])/dx)], y,label="ML Pred")
         plt.plot(u_[ int((xs-x_lim[0])/dx)], y,label='Exact')
     plt.legend(['ML Pred', 'Exact'])
+    save_fig("U_profiles.png")
 
-    plt.figure(4)
+
+    plt.figure(7)
     plt.title("skin friction")
 
     x_grid = X[:, 0]                    # 1D x coordinates of the grid
@@ -578,20 +614,19 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols, save):
     plt.xlabel('x')
     plt.ylabel('cf')
     plt.legend()
+    save_fig("Cf.png")
 
     # Pressure field: for Blasius flow expect p ~ 0 away from the leading edge
-    plt.figure(6)
+    plt.figure(8)
     plt.title('Predicted p')
     p_lim = float(jnp.max(jnp.abs(p_pred_grid)))
     cf = plt.contourf(X, Y, p_pred_grid, cmap='RdBu_r', levels=np.linspace(-p_lim, p_lim, 101))
     plt.colorbar(cf, label="p")
     plt.ylabel('Y')
     plt.xlabel('X')
-    plt.show()
+    save_fig("P_field.png")
 
-    if save==True:
-        
-        save_state('opt_NS.pkl', out)
+
 
 def save_state(path, out):
     state = {
@@ -603,13 +638,13 @@ def save_state(path, out):
     }
     state = tree_util.tree_map(
         lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, state)
-    path = HERE / path              # relative paths resolve to this script's folder
+    path = OUT_DIR / path           # relative paths resolve to the output folder
     with open(path, 'wb') as f:    #write binary file
         pickle.dump(state, f)
     print(f"Saved state to {path}")
 
 def load_state(path):
-    path = HERE / path              # same folder as save_state
+    path = OUT_DIR / path           # same folder as save_state
     with open(path, 'rb') as f:     #read binary file
         state = pickle.load(f)
     return TrainOutput(**state) 
@@ -617,15 +652,13 @@ def load_state(path):
     
 
 # %%
-#Main training script
+"Initialisation"
 if __name__ == "__main__":
     
     # Load data relative to this script's folder, independent of the working directory
-    
-    data_dir = data_path
 
-    u_data = np.loadtxt(os.path.join(data_dir, "sol_u.csv"), delimiter=",")
-    v_data = np.loadtxt(os.path.join(data_dir, "sol_v.csv"), delimiter=",")
+    u_data = np.loadtxt(os.path.join(data_path, "sol_u.csv"), delimiter=",")
+    v_data = np.loadtxt(os.path.join(data_path, "sol_v.csv"), delimiter=",")
     
     #Domain of solution is [1,0.2]
     
@@ -667,17 +700,19 @@ if __name__ == "__main__":
     layers = [2, 50, 50, 50, 50, 3]
 
     # %%
-    #Stage 1
+    """ADAM"""
     out = train_adam(x_f, y_f, lr_net=5e-4, lr_lam=1e-5, end_value=1e-6, nIter=NADAM)
 
 
     # %%
-    #Stage 2
+    """SSBROYDEN"""
     out = train_optimistix(x_f, y_f, nIter=NBROYDEN, state=out)
 
     
     # %%
+    """Post process"""
     
-    post_process(out, x_star, y_star, u_star, X, Y, plotcols=False, save=True)
+    save_state("opt_NS.pkl", out)
+    post_process(out, x_star, y_star, u_star, X, Y, plotcols=False)
 
 # %%
