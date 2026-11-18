@@ -57,15 +57,19 @@ jax.config.update("jax_enable_x64", True)
 
 RE = 1000
 
-x_lim, y_lim = [-0.2,1], [0,0.4]   #Domain Limits
+X_LIM, Y_LIM = [-0.2,1], [0,0.5]   #Domain Limits
 
-NADAM = 30000
-NBROYDEN = 60000
-NDATA = 1000
-NCOLS = 10000
-N_CHUNKS = 30
+NADAM = 6000   #Number of ADAM iterations
+N_IN_ADAM = 3000  #Number of col points in ADAM stage
+LR_NET, LR_LAM, LR_END = 5e-4, 1e-5, 1e-6
 
-key = random.key(123)  # Random key with seed 1234
+NBROYDEN = 60000    #Number of broyden iterations
+N_IN_BROYDEN = 14000    #Number of col points in Broyden stage
+
+NDATA = 1500
+N_CHUNKS = 15
+
+key = random.key(12)  # Random key with seed 12
 key_test = random.split(key, 2)
 
 
@@ -168,13 +172,16 @@ def net_u(params, x, y):
     y_pred = predict(params, x_con)
     return y_pred
 
+# ---------------------------------------------------------
+# Boundary points
+# ---------------------------------------------------------
 
-def boundary_points(ndata, x_lim, y_lim):
+def boundary_points(ndata, X_LIM, Y_LIM):
 
-    x0 = x_lim[0]
-    x1 = x_lim[1]
-    y0 = y_lim[0]
-    y1 = y_lim[1]
+    x0 = X_LIM[0]
+    x1 = X_LIM[1]
+    y0 = Y_LIM[0]
+    y1 = Y_LIM[1]
     
     # Create evenly spaced points around boundary
     n_inlet = round(NDATA*0.5*( (y1 - y0) / (x1 - x0 + y1 - y0)))
@@ -209,6 +216,26 @@ def boundary_points(ndata, x_lim, y_lim):
 
     return inflow, sym, wall, top, outflow
 
+# ---------------------------------------------------------
+# Collocation points
+# ---------------------------------------------------------
+
+def generate_cols(ncols):
+        
+    s = lhs(2, samples=ncols)           # uniform in [0,1]^2
+    
+    X_f_train = np.zeros((ncols,2), dtype='float64')
+    
+    p = 2 # clustered toward the wall
+    
+    X_f_train[:,0] = (s[:, 0])*(X_LIM[1]-X_LIM[0]) + X_LIM[0]
+    X_f_train[:,1] = (s[:, 1]**p)*(Y_LIM[1]-Y_LIM[0]) + Y_LIM[0]
+
+    # Separate x and y for collocation points
+    x_f = X_f_train[:, 0]
+    y_f = X_f_train[:, 1]
+
+    return x_f, y_f
 
 # ---------------------------------------------------------
 # Helper functions for gradient
@@ -259,55 +286,34 @@ def loss_ff(params, x_f, y_f, lambda_f):
     Residual of NS equations
     """
     
-    # Predict u at collocation points
-    u_vec = vmap(net_u, (None, 0, 0))(params, x_f, y_f)
-    u = u_vec[:,0]
-    v = u_vec[:,1]
-    p = u_vec[:,2]
-    
     #gradient functions
-    
-    u_xf = grad(u_fn,argnums=1)
-    u_yf = grad(u_fn,argnums=2)
 
-    v_xf = grad(v_fn,argnums=1)
-    v_yf = grad(v_fn,argnums=2)
+    def residual(params, x, y):
 
-    p_xf = grad(p_fn,argnums=1)
-    p_yf = grad(p_fn,argnums=2)
+        F = net_u(params, x, y)
+        J_x, J_y = jax.jacfwd(net_u, argnums=(1, 2))(params, x, y)
+        (H_xx, _), (_, H_yy) = jax.jacfwd(jax.jacfwd(net_u, argnums=(1, 2)),
+                                      argnums=(1, 2))(params, x, y)
+        
+        U, V, P = F[0], F[1], F[2]
+        ux, vx, px = J_x
+        uy, vy, py = J_y
+        uxx, vxx = H_xx[0], H_xx[1]
+        uyy, vyy = H_yy[0], H_yy[1]
 
-    u_xxf = grad(u_xf, argnums=1)   
-    u_yyf = grad(u_yf, argnums=2)
+        res1 = U * ux + V * uy - (1/RE)*(uxx + uyy) + px
+        res2 = U * vx + V * vy - (1/RE)*(vxx + vyy) + py
+        res3 = ux + vy  
 
-    v_xxf = grad(v_xf, argnums=1)   
-    v_yyf = grad(v_yf, argnums=2)
-    
-    
-    
-    
-    u_x = vmap(u_xf, in_axes=(None, 0, 0))(params, x_f, y_f)
-    u_y = vmap(u_yf, in_axes=(None, 0, 0))(params, x_f, y_f)
+        return jnp.array([res1, res2, res3])
 
-    v_x = vmap(v_xf, in_axes=(None, 0, 0))(params, x_f, y_f)
-    v_y = vmap(v_yf, in_axes=(None, 0, 0))(params, x_f, y_f)
+    res = jax.vmap(residual, in_axes=(None, 0, 0))(params, x_f, y_f)
 
-    p_x = vmap(p_xf, in_axes=(None, 0, 0))(params, x_f, y_f)
-    p_y = vmap(p_yf, in_axes=(None, 0, 0))(params, x_f, y_f)
-    
-    u_xx = vmap(u_xxf, in_axes=(None, 0, 0))(params, x_f, y_f)
-    u_yy = vmap(u_yyf, in_axes=(None, 0, 0))(params, x_f, y_f)
-    v_xx = vmap(v_xxf, in_axes=(None, 0, 0))(params, x_f, y_f)
-    v_yy = vmap(v_yyf, in_axes=(None, 0, 0))(params, x_f, y_f)
+    loss_momu = jnp.mean((lambda_f[0] * res[:, 0])**2)
+    loss_momv = jnp.mean((lambda_f[1] * res[:, 1])**2)
+    loss_cont = jnp.mean((lambda_f[2] * res[:, 2])**2)   
 
-    res1 = u.flatten() * u_x + v.flatten()*u_y - (1/RE)*(u_xx + u_yy) + p_x
-    res2 = u.flatten() * v_x + v.flatten()*v_y - (1/RE)*(v_xx + v_yy) + p_y
-    res3 = u_x + v_y  
-
-    loss_momu  = jnp.mean((lambda_f[0] * res1)**2)
-    loss_momv  = jnp.mean((lambda_f[1] * res2)**2)
-    loss_cont = jnp.mean((lambda_f[2] * res3)**2)    
-
-    raw = jnp.mean(res1 ** 2) + jnp.mean(res2 ** 2) + jnp.mean(res3 ** 2)               
+    raw = jnp.sum(jnp.mean(res**2, axis=0))          
                                                          
     return loss_momu + loss_momv + loss_cont, raw
 
@@ -402,8 +408,12 @@ def train_optimistix(x_f, y_f, nIter, state):
     
     solver = optx.BestSoFarMinimiser(solver)
 
-    params, opt_state, epoch, list_d, list_f = state
-    list_d, list_f = list(list_d), list(list_f)   # copy so the Adam history isn't modified in place
+    params, opt_state, epoch, loss_d, loss_f = state
+    # Collect history as NumPy chunks (a new list, so the Adam history isn't modified in place)
+    hist_d = [np.asarray(loss_d, dtype=float)]
+    hist_f = [np.asarray(loss_f, dtype=float)]
+
+    x_f, y_f = jnp.asarray(x_f), jnp.asarray(y_f)
 
     def total_loss(params, args):
         
@@ -421,22 +431,22 @@ def train_optimistix(x_f, y_f, nIter, state):
                     has_aux=True, max_steps=nIter//N_CHUNKS, throw=False)
             params['net'] = sol.value
             _, (ld, lp) = total_loss(sol.value, args)
-           
-
-            print(f"  ssbroyden {c + 1:3d}/{N_CHUNKS}  steps {int(sol.stats['num_steps']):5d}"
-                  f"  loss p{float(lp):.3e} loss d{float(ld):.3e}")
-
+            ld, lp = float(ld), float(lp)          # one transfer each per chunk
             steps = int(sol.stats['num_steps'])
             epoch += steps
 
-            list_d.extend([ld] * steps)
-            list_f.extend([lp] * steps)
+            print(f"  ssbroyden {c + 1:3d}/{N_CHUNKS}  steps {steps:5d}"
+                  f"  loss p{lp:.3e} loss d{ld:.3e}")
+
+            # Hold the chunk's loss constant over every step it took
+            hist_d.append(np.full(steps, ld))
+            hist_f.append(np.full(steps, lp))
 
             if sol.result == optx.RESULTS.successful:
                 print("  converged")
-                break  
+                break
 
-    return TrainOutput(params, opt_state, epoch, list_d, list_f)
+    return TrainOutput(params, opt_state, epoch, np.concatenate(hist_d), np.concatenate(hist_f))
 
 # ---------------------------------------------------------
 # Training function
@@ -446,6 +456,9 @@ def train_adam(x_f, y_f, lr_net, lr_lam, end_value, nIter):
     
 
     optimizer = make_adam(lr_net, lr_lam, end_value, decay_steps=nIter)
+
+    # Move collocation points to the device once, instead of a host->device copy every step
+    x_f, y_f = jnp.asarray(x_f), jnp.asarray(y_f)
 
     #---Initizialise weights---
     
@@ -471,9 +484,15 @@ def train_adam(x_f, y_f, lr_net, lr_lam, end_value, nIter):
         list_d.append(ld)
         list_f.append(lp)
 
-        pbar.set_postfix({'Loss (physics)': lp, 'Loss (data)': ld})
+        if it % 10 ==0:
 
-    return TrainOutput(params, opt_state, epoch, list_d, list_f)
+            pbar.set_postfix({'Loss (physics)': lp, 'Loss (data)': ld})
+
+    # One device->host transfer for the whole history, instead of one per entry later on
+    loss_d = np.asarray(jnp.stack(list_d))
+    loss_f = np.asarray(jnp.stack(list_f))
+
+    return TrainOutput(params, opt_state, epoch, loss_d, loss_f)
 
 # ---------------------------------------------------------
 # Post-processing
@@ -567,7 +586,7 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
     save_fig("V_field.png")
     
     num = 10
-    slices = np.linspace(0, x_lim[1], num)    
+    slices = np.linspace(0, X_LIM[1], num)    
     
     plt.figure(4)
     plt.title('U_Error')
@@ -596,8 +615,8 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
         plt.xlabel('u')
         if i == 0:
             plt.ylabel('y')   # label only the first (leftmost) profile
-        plt.plot(u_pred_grid[ int((xs-x_lim[0])/dx)], y,label="ML Pred")
-        plt.plot(u_[ int((xs-x_lim[0])/dx)], y,label='Exact')
+        plt.plot(u_pred_grid[ int((xs-X_LIM[0])/dx)], y,label="ML Pred")
+        plt.plot(u_[ int((xs-X_LIM[0])/dx)], y,label='Exact')
     plt.legend(['ML Pred', 'Exact'])
     save_fig("U_profiles.png")
 
@@ -606,7 +625,7 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
     plt.title("skin friction")
 
     x_grid = X[:, 0]                    # 1D x coordinates of the grid
-    idx_ = round( (0-x_lim[0]) / dx)    # index of the leading edge (x = 0)
+    idx_ = round( (0-X_LIM[0]) / dx)    # index of the leading edge (x = 0)
     x_wall = x_grid[idx_+1:]            # plate only, skip x = 0 (singular)
 
     plt.plot(x_wall, skin_cf(out.params['net'], x_wall), label='ML Pred')
@@ -633,8 +652,8 @@ def save_state(path, out):
         'params': out.params,
         'opt_state': out.opt_state,
         'epoch': out.epoch,                 # whichever field holds start_epoch + nIter
-        'loss_d': [float(l) for l in out.loss_d],
-        'loss_f': [float(l) for l in out.loss_f],
+        'loss_d': np.asarray(out.loss_d, dtype=float),
+        'loss_f': np.asarray(out.loss_f, dtype=float),
     }
     state = tree_util.tree_map(
         lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, state)
@@ -660,8 +679,8 @@ if __name__ == "__main__":
     
     #Domain of solution is [1,0.2]
     
-    x = np.linspace(x_lim[0],x_lim[1], u_data.shape[0])
-    y = np.linspace(y_lim[0],y_lim[1], u_data.shape[1])
+    x = np.linspace(X_LIM[0],X_LIM[1], u_data.shape[0])
+    y = np.linspace(Y_LIM[0],Y_LIM[1], u_data.shape[1])
     
     # Create meshgrid for full domain
     X, Y = np.meshgrid(x, y, indexing='ij')   
@@ -672,22 +691,9 @@ if __name__ == "__main__":
 
     # Create Boundary points
 
-    IN_ , SYM, WALL, TOP, OUTFLOW = boundary_points(NDATA, x_lim, y_lim)
+    IN_ , SYM, WALL, TOP, OUTFLOW = boundary_points(NDATA, X_LIM, Y_LIM)
     
     # Generate collocation points using Latin Hypercube Sampling
-    
-    s = lhs(2, samples=NCOLS)           # uniform in [0,1]^2
-    
-    X_f_train = np.zeros((NCOLS,2), dtype='float64')
-    
-    p = 2 # clustered toward the wall
-    
-    X_f_train[:,0] = (s[:, 0])*(x_lim[1]-x_lim[0]) + x_lim[0]
-    X_f_train[:,1] = (s[:, 1]**p)*(y_lim[1]-y_lim[0]) + y_lim[0]
-
-    # Separate x and y for collocation points
-    x_f = X_f_train[:, 0]
-    y_f = X_f_train[:, 1]
 
     # Separate x and y for full test grid
     x_star = X_star[:, 0]
@@ -699,14 +705,14 @@ if __name__ == "__main__":
 
     # %%
     """ADAM"""
-    out = train_adam(x_f, y_f, lr_net=5e-4, lr_lam=1e-5, end_value=1e-6, nIter=NADAM)
-
+    x_f, y_f = generate_cols(N_IN_ADAM)
+    out = train_adam(x_f, y_f, lr_net=LR_NET, lr_lam=LR_LAM, end_value=LR_END, nIter=NADAM)
 
     # %%
     """SSBROYDEN"""
+    x_f, y_f = generate_cols(N_IN_BROYDEN)
     out = train_optimistix(x_f, y_f, nIter=NBROYDEN, state=out)
 
-    
     # %%
     """Post process"""
     
