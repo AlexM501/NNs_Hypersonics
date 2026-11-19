@@ -57,17 +57,26 @@ jax.config.update("jax_enable_x64", True)
 
 RE = 1000
 
-X_LIM, Y_LIM = [-0.2,1], [0,0.5]   #Domain Limits
+X_LIM, Y_LIM = [-0.5,1.5], [0,1.0]   #Domain Limits
 
-NADAM = 6000   #Number of ADAM iterations
-N_IN_ADAM = 3000  #Number of col points in ADAM stage
-LR_NET, LR_LAM, LR_END = 5e-4, 1e-5, 1e-6
+NADAM = 20000   #Number of ADAM iterations
+N_IN_ADAM = 4000  #Number of col points in ADAM stage
+LR_NET, LR_LAM, LR_END = 5e-4, 1e-6, 1e-7
 
 NBROYDEN = 60000    #Number of broyden iterations
 N_IN_BROYDEN = 14000    #Number of col points in Broyden stage
 
 NDATA = 1500
 N_CHUNKS = 15
+
+W_BC = 10.0   #Weight penalty of boundary conditios
+
+# Boundary-layer (stretched) scaling: Y = sqrt(Re) y, V = sqrt(Re) v, P = sqrt(Re) p.
+# The network works internally in (x, Y) -> (u, V, P); everything outside net_u stays physical.
+# Set USE_BL_SCALING = False to recover the original unscaled formulation exactly.
+USE_BL_SCALING = True
+SQRE = float(np.sqrt(RE)) if USE_BL_SCALING else 1.0
+YSCALE = 10.0 if USE_BL_SCALING else 1.0      # network input is Y / YSCALE (keeps it O(1))
 
 key = random.key(12)  # Random key with seed 12
 key_test = random.split(key, 2)
@@ -166,11 +175,17 @@ def predict(params, X):
 @jit
 def net_u(params, x, y):
     """
-    Predict the solution u(x,t) for one point.
+    Predict the physical solution (u, v, p) at one point (x, y).
+
+    Internally the network sees the stretched coordinate Y = sqrt(Re) y and
+    outputs (u, V, P) = (u, sqrt(Re) v, sqrt(Re) p), which are all O(1) in the
+    boundary layer. Converting back to (u, v, p) here means autodiff w.r.t.
+    physical y applies the chain rule automatically.
     """
-    x_con = jnp.array([x, y])     # combine x and y into one input vector
-    y_pred = predict(params, x_con)
-    return y_pred
+    Y = SQRE * y
+    x_con = jnp.array([x, Y / YSCALE])     # combine x and Y into one input vector
+    uVP = predict(params, x_con)
+    return uVP * jnp.array([1.0, 1.0 / SQRE, 1.0 / SQRE])   # (u, V, P) -> (u, v, p)
 
 # ---------------------------------------------------------
 # Boundary points
@@ -235,7 +250,7 @@ def generate_cols(ncols):
     x_f = X_f_train[:, 0]
     y_f = X_f_train[:, 1]
 
-    return x_f, y_f
+    return jnp.asarray(x_f), jnp.asarray(y_f)
 
 # ---------------------------------------------------------
 # Helper functions for gradient
@@ -267,6 +282,12 @@ def loss_df(params):
     g_sym = g(params, SYM[:, 0], SYM[:, 1])     # du/dy
     g_top = g(params, TOP[:, 0], TOP[:, 1])
 
+    # Express BCs in stretched variables so every term is O(1):
+    # V = sqrt(Re) v, P = sqrt(Re) p, du/dY = (du/dy) / sqrt(Re)
+    s = jnp.array([1.0, SQRE, SQRE])
+    q_in, q_sym, q_wall, q_top, q_out = (q * s for q in (q_in, q_sym, q_wall, q_top, q_out))
+    g_sym, g_top = g_sym / SQRE, g_top / SQRE
+
     loss_bc = (jnp.mean((q_in[:, 0] - 1.0) ** 2 + q_in[:, 1] ** 2)
          + jnp.mean(q_sym[:, 1] ** 2 + g_sym ** 2)
          + jnp.mean(q_wall[:, 0] ** 2 + q_wall[:, 1] ** 2)
@@ -278,17 +299,8 @@ def loss_df(params):
 # ---------------------------------------------------------
 # Physics loss: enforce eq.
 # ---------------------------------------------------------
-
-
 @jit
-def loss_ff(params, x_f, y_f, lambda_f):
-    """
-    Residual of NS equations
-    """
-    
-    #gradient functions
-
-    def residual(params, x, y):
+def residual(params, x, y):
 
         F = net_u(params, x, y)
         J_x, J_y = jax.jacfwd(net_u, argnums=(1, 2))(params, x, y)
@@ -303,9 +315,21 @@ def loss_ff(params, x_f, y_f, lambda_f):
 
         res1 = U * ux + V * uy - (1/RE)*(uxx + uyy) + px
         res2 = U * vx + V * vy - (1/RE)*(vxx + vyy) + py
-        res3 = ux + vy  
+        res3 = ux + vy
+
+        # In stretched variables res1 and res3 are unchanged, but the v-momentum
+        # residual is O(1/sqrt(Re)); multiply by sqrt(Re) so it is O(1) like the others.
+        res2 = SQRE * res2
 
         return jnp.array([res1, res2, res3])
+
+@jit
+def loss_ff(params, x_f, y_f, lambda_f):
+    """
+    Residual of NS equations
+    """
+    
+    #gradient functions
 
     res = jax.vmap(residual, in_axes=(None, 0, 0))(params, x_f, y_f)
 
@@ -316,6 +340,17 @@ def loss_ff(params, x_f, y_f, lambda_f):
     raw = jnp.sum(jnp.mean(res**2, axis=0))          
                                                          
     return loss_momu + loss_momv + loss_cont, raw
+
+def residualcont(params, x, y):
+    
+    F = net_u(params, x, y)
+    J_x, J_y = jax.jacfwd(net_u, argnums=(1, 2))(params, x, y)
+            
+    ux, vx, px = J_x
+    uy, vy, py = J_y
+    res3 = ux + vy  
+    
+    return res3**2
 
 
 # ---------------------------------------------------------
@@ -364,7 +399,7 @@ def step_adam(opt_state, params, x_f, y_f, optimizer, it):
         bias_f = b / (1 + b)    #slowly adds in physics
         bias_d = 1 / (1 + b)
         
-        ld = loss_df(params['net'])
+        ld = loss_df(params['net'])*W_BC
         lp_w, lp = loss_ff(params['net'], x_f, y_f, params['lambda_f'])
         return ld*bias_d + lp_w*bias_f, (ld, lp)                # (value to differentiate, aux)
 
@@ -419,7 +454,7 @@ def train_optimistix(x_f, y_f, nIter, state):
         
         lambda_f, x_f, y_f = args
 
-        ld = loss_df(params)
+        ld = loss_df(params)*W_BC
         _, lp = loss_ff(params, x_f, y_f, lambda_f)
 
         return ld + lp, (ld, lp)
@@ -454,13 +489,13 @@ def train_optimistix(x_f, y_f, nIter, state):
 # Training function
 # ---------------------------------------------------------
 
-def train_adam(x_f, y_f, lr_net, lr_lam, end_value, nIter):
+def train_adam(lr_net, lr_lam, end_value, nIter):
     
 
     optimizer = make_adam(lr_net, lr_lam, end_value, decay_steps=nIter)
 
     # Move collocation points to the device once, instead of a host->device copy every step
-    x_f, y_f = jnp.asarray(x_f), jnp.asarray(y_f)
+    x_f, y_f = generate_cols(N_IN_ADAM)
 
     #---Initizialise weights---
     
@@ -476,6 +511,7 @@ def train_adam(x_f, y_f, lr_net, lr_lam, end_value, nIter):
      #---Training loop---
 
     epoch = 0
+    
 
     pbar = trange(nIter)
     for it in pbar:
@@ -487,6 +523,8 @@ def train_adam(x_f, y_f, lr_net, lr_lam, end_value, nIter):
         list_f.append(lp)
 
         if it % 10 ==0:
+
+            x_f, y_f = generate_cols(N_IN_ADAM)
 
             pbar.set_postfix({'Loss (physics)': lp, 'Loss (data)': ld})
 
@@ -516,16 +554,25 @@ def save_fig(name, dpi=200):
 
 
 def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
+
+    #Test Domain
+
+    dx = X[:,0][1] - X[:,0][0]
+    dy = Y[0,:][1] - Y[0,:][0]
     
     u_pred = predict_y(out.params['net'], x_star, y_star)
-        
-    err_u = jnp.linalg.norm(u_star[:, 0] - u_pred[:, 0]) / jnp.linalg.norm(u_star[:, 0])
-    err_v = jnp.linalg.norm(u_star[:, 1] - u_pred[:, 1]) / jnp.linalg.norm(u_star[:, 1])
-    
-    #rel_err = jnp.linalg.norm(u_star - u_pred, axis=0) / jnp.linalg.norm(u_star, axis=0)   
-    
-    print('Error u: %e' % (err_u))
-    print('Error v: %e' % (err_v)) 
+
+    # Error over the sub-domain x in [0.1, 1], y in [0, 0.4] (excludes leading edge and upstream)
+    X_ERR, Y_ERR = [0.1, 1.0], [0.0, 0.4]
+    mask = ((x_star >= X_ERR[0]) & (x_star <= X_ERR[1]) &
+            (y_star >= Y_ERR[0]) & (y_star <= Y_ERR[1]))
+    x_sub, y_sub, u_sub = x_star[mask], y_star[mask], u_star[mask]
+
+    u_pred_sub = predict_y(out.params['net'], x_sub, y_sub)
+    err_u_sub = jnp.linalg.norm(u_sub[:, 0] - u_pred_sub[:, 0]) / jnp.linalg.norm(u_sub[:, 0])
+    err_v_sub = jnp.linalg.norm(u_sub[:, 1] - u_pred_sub[:, 1]) / jnp.linalg.norm(u_sub[:, 1])
+    print('Error u : %e' % (err_u_sub))
+    print('Error v : %e' % (err_v_sub))
     
      
     epochs = jnp.arange(out.epoch)
@@ -581,18 +628,15 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
 
     plt.figure(3)
     plt.title('Predicted v')
-    cf2 = plt.contourf(X, Y, v_pred_grid, cmap='inferno', levels=np.linspace(0, jnp.max(v_pred_grid), 101))
+    cf2 = plt.contourf(X, Y, v_pred_grid, cmap='inferno', levels=np.linspace(0, 0.2, 101))
     plt.colorbar(cf2, label="v") 
     plt.ylabel('Y') 
     plt.xlabel('X') 
     save_fig("V_field.png")
     
-    num = 10
-    slices = np.linspace(0, X_LIM[1], num)    
-    
     plt.figure(4)
     plt.title('U_Error')
-    cf = plt.contourf(X, Y, u_error_grid, cmap='inferno', levels=np.linspace(jnp.min(u_error_grid), jnp.max(u_error_grid), 101))
+    cf = plt.contourf(X, Y, u_error_grid, cmap='inferno', levels=np.linspace(0, jnp.quantile(u_error_grid, 0.99), 101))
     plt.colorbar(cf, label="u-upred")              # attach to the filled plot explicitly
     plt.ylabel('Y') 
     plt.xlabel('X') 
@@ -600,26 +644,34 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
 
     plt.figure(5)
     plt.title('V_Error')
-    cf = plt.contourf(X, Y, v_error_grid, cmap='inferno', levels=np.linspace(jnp.min(v_error_grid), jnp.max(v_error_grid), 101))
+    cf = plt.contourf(X, Y, v_error_grid, cmap='inferno', levels=np.linspace(0, jnp.quantile(v_error_grid, 0.99), 101))
     plt.colorbar(cf, label="v-vpred")              # attach to the filled plot explicitly
     plt.ylabel('Y') 
     plt.xlabel('X') 
     save_fig("V_error.png")
     
-    dx = X[:,0][1] - X[:,0][0]
     
-    plt.figure(6, figsize=(2*num, 4))   # wide enough for 'num' side-by-side profiles
-    for i, xs in enumerate(slices):     # 'xs' so the grid array isn't overwritten
+    num = 10
+    slices = np.linspace(0.1, X_LIM[1], num)  
+    
+    x_grid = X[:, 0]
+    y_grid = Y[0, :]
 
-
-        plt.subplot(1, num,i+1)
-        plt.title(f'x = {xs:.2f}')
-        plt.xlabel('u')
-        if i == 0:
-            plt.ylabel('y')   # label only the first (leftmost) profile
-        plt.plot(u_pred_grid[ int((xs-X_LIM[0])/dx)], y,label="ML Pred")
-        plt.plot(u_[ int((xs-X_LIM[0])/dx)], y,label='Exact')
-    plt.legend(['ML Pred', 'Exact'])
+    plt.figure(6)
+    plt.title('Similar Solutions')
+    # Single reference curve: numerical solution at the last station
+    i_ref = int(np.argmin(np.abs(x_grid - slices[-1])))
+    eta_ref = y_grid * np.sqrt(RE / x_grid[i_ref])
+    plt.plot(u_[i_ref], eta_ref, 'k-', lw=1.2, label=f'Numerical, x={x_grid[i_ref]:.2f}')
+    for xs in slices:
+        i  = int(np.argmin(np.abs(x_grid - xs)))   # nearest grid station
+        xi = x_grid[i]
+        eta = y_grid * np.sqrt(RE / xi)            # Blasius similarity variable
+        plt.plot(u_pred_grid[i], eta, ':', label=f'ML, x={xi:.2f}')
+    plt.xlabel(r'$u/U_\infty$')
+    plt.ylabel(r'$\eta = y\sqrt{Re/x}$')
+    plt.ylim(0, 8)
+    plt.legend(fontsize=7)
     save_fig("U_profiles.png")
 
 
@@ -630,10 +682,10 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
     idx_ = round( (0-X_LIM[0]) / dx)    # index of the leading edge (x = 0)
     x_wall = x_grid[idx_+1:]            # plate only, skip x = 0 (singular)
 
-    plt.plot(x_wall, skin_cf(out.params['net'], x_wall), label='ML Pred')
-    plt.plot(x_wall, 0.664/(np.sqrt(RE*x_wall)), label='Exact')
+    plt.plot(x_wall, skin_cf(out.params['net'], x_wall)*(np.sqrt(RE*x_wall)), label='ML Pred')
+    plt.plot(x_wall, 0.664*jnp.ones_like(x_wall), label='Exact')
     plt.xlabel('x')
-    plt.ylabel('cf')
+    plt.ylabel(r'$cf * \sqrt{Re/x}$')
     plt.legend()
     save_fig("Cf.png")
 
@@ -646,6 +698,50 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
     plt.ylabel('Y')
     plt.xlabel('X')
     save_fig("P_field.png")
+
+    plt.figure(9)
+    plt.title('Blaisus u')
+    cf = plt.contourf(X, Y, u_, cmap='inferno', levels=np.linspace(0, jnp.max(u_pred_grid), 101))
+    plt.colorbar(cf, label="u")              # attach to the filled plot explicitly
+    plt.ylabel('Y')
+    plt.xlabel('X')
+    save_fig("Blasius_u.png")
+
+    plt.figure(10)
+    plt.title('Blaisus v')
+    cf = plt.contourf(X, Y, v_, cmap='inferno', levels=np.linspace(0, 0.15, 101))
+    plt.colorbar(cf, label="v")              # attach to the filled plot explicitly
+    plt.ylabel('Y')
+    plt.xlabel('X')
+    save_fig("Blasius_v.png")
+
+    # Continuity Error Plot
+
+    cont_e = vmap(residualcont, (None, 0, 0))(out.params['net'], x_star, y_star).reshape(X.shape)
+
+    plt.figure(11)
+    plt.title('Cont error')
+    cf = plt.contourf(X, Y, cont_e, cmap='inferno', levels=np.linspace(0, jnp.quantile(cont_e, 0.99), 101))
+    plt.colorbar(cf, label="residual") 
+    plt.ylabel('Y')
+    plt.xlabel('X')
+    save_fig("ContError.png")
+
+    def resplot(params, x, y):
+
+        return jnp.mean(residual(params, x, y)) **2
+
+    cont_p = vmap(resplot, (None, 0, 0))(out.params['net'], x_star, y_star).reshape(X.shape)
+
+    plt.figure(12)
+    plt.title('Physics error')
+    cf = plt.contourf(X, Y, cont_p, cmap='inferno', levels=np.linspace(0, jnp.quantile(cont_p, 0.99), 101))
+    plt.colorbar(cf, label="residual") 
+    plt.ylabel('Y')
+    plt.xlabel('X')
+    save_fig("PError.png")
+
+    
 
 
 
@@ -681,15 +777,16 @@ if __name__ == "__main__":
     
     #Domain of solution is [1,0.2]
     
-    x = np.linspace(X_LIM[0],X_LIM[1], u_data.shape[0])
-    y = np.linspace(Y_LIM[0],Y_LIM[1], u_data.shape[1])
+    x = jnp.linspace(X_LIM[0],X_LIM[1], u_data.shape[0])
+    y = jnp.linspace(Y_LIM[0],Y_LIM[1], u_data.shape[1])
+
     
     # Create meshgrid for full domain
-    X, Y = np.meshgrid(x, y, indexing='ij')   
+    X, Y = jnp.meshgrid(x, y, indexing='ij')  
     
     # Flatten coordinates into test points
-    X_star = np.hstack((X.flatten()[:,None], Y.flatten()[:,None]))
-    u_star = np.stack((u_data.flatten(), v_data.flatten()), axis=1)
+    X_star = jnp.hstack((X.flatten()[:,None], Y.flatten()[:,None]))
+    u_star = jnp.stack((u_data.flatten(), v_data.flatten()), axis=1)
 
     # Create Boundary points
 
@@ -707,8 +804,7 @@ if __name__ == "__main__":
 
     # %%
     """ADAM"""
-    x_f, y_f = generate_cols(N_IN_ADAM)
-    out = train_adam(x_f, y_f, lr_net=LR_NET, lr_lam=LR_LAM, end_value=LR_END, nIter=NADAM)
+    out = train_adam(lr_net=LR_NET, lr_lam=LR_LAM, end_value=LR_END, nIter=NADAM)
 
     # %%
     """SSBROYDEN"""
@@ -718,7 +814,7 @@ if __name__ == "__main__":
     # %%
     """Post process"""
     
-    save_state("opt_NS.pkl", out)
+    #save_state("opt_NS.pkl", out)
     post_process(out, x_star, y_star, u_star, X, Y, plotcols=False)
 
 # %%

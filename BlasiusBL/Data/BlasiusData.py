@@ -22,7 +22,7 @@ dx = 0.0002
 dy = 0.005
 Re = 1000
 
-x_lim, y_lim = [[-0.2,1], [0,0.5]]   #Domain Limits
+x_lim, y_lim = [[-0.5,1.5], [0,1]]   #Domain Limits
 
 Nx = int(round((x_lim[1] - x_lim[0]) / dx + 1, 0))
 Ny = int(round((y_lim[1] - y_lim[0])/ dy + 1, 0))
