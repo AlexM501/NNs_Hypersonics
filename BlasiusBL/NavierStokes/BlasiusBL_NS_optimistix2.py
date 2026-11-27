@@ -59,11 +59,11 @@ RE = 1000
 
 X_LIM, Y_LIM = [-0.5,1.5], [0,1.0]   #Domain Limits
 
-NADAM = 20000   #Number of ADAM iterations
+NADAM = 100 #20000   #Number of ADAM iterations
 N_IN_ADAM = 4000  #Number of col points in ADAM stage
 LR_NET, LR_LAM, LR_END = 5e-4, 1e-6, 1e-7
 
-NBROYDEN = 60000    #Number of broyden iterations
+NBROYDEN = 100 # 60000    #Number of broyden iterations
 N_IN_BROYDEN = 14000    #Number of col points in Broyden stage
 X0 = 0.005
 
@@ -184,7 +184,7 @@ def net_u(params, x, y):
     physical y applies the chain rule automatically.
     """
     Y = SQRE * y
-    
+
     s = jnp.sqrt(X0 + 0.5 * (x + jnp.sqrt(x**2 + 1e-4)))     # smooth sqrt(max(x, 0))
 
     x_con = jnp.array([x, Y / YSCALE, s, jnp.tanh(Y / (5.0 * s))])     # combine x and Y into one input vector
