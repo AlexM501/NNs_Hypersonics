@@ -6,6 +6,7 @@ import optimistix as optx
 
 # ---------------------------------------------------------------- physics
 GAMMA, PR, MA, RE = 1.4, 0.72, 0.1, 1000
+
 MU = 1.0 / RE
 RHO0 = 1.0
 P0 = RHO0 / (MA**2 * GAMMA)     # 71.43

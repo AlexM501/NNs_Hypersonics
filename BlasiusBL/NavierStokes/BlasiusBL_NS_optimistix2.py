@@ -65,6 +65,7 @@ LR_NET, LR_LAM, LR_END = 5e-4, 1e-6, 1e-7
 
 NBROYDEN = 60000    #Number of broyden iterations
 N_IN_BROYDEN = 14000    #Number of col points in Broyden stage
+X0 = 0.005
 
 NDATA = 1500
 N_CHUNKS = 15
@@ -183,8 +184,13 @@ def net_u(params, x, y):
     physical y applies the chain rule automatically.
     """
     Y = SQRE * y
-    x_con = jnp.array([x, Y / YSCALE])     # combine x and Y into one input vector
+    
+    s = jnp.sqrt(X0 + 0.5 * (x + jnp.sqrt(x**2 + 1e-4)))     # smooth sqrt(max(x, 0))
+
+    x_con = jnp.array([x, Y / YSCALE, s, jnp.tanh(Y / (5.0 * s))])     # combine x and Y into one input vector
+    
     uVP = predict(params, x_con)
+
     return uVP * jnp.array([1.0, 1.0 / SQRE, 1.0 / SQRE])   # (u, V, P) -> (u, v, p)
 
 # ---------------------------------------------------------
@@ -319,7 +325,6 @@ def residual(params, x, y):
 
         # In stretched variables res1 and res3 are unchanged, but the v-momentum
         # residual is O(1/sqrt(Re)); multiply by sqrt(Re) so it is O(1) like the others.
-        res2 = SQRE * res2
 
         return jnp.array([res1, res2, res3])
 
@@ -800,7 +805,7 @@ if __name__ == "__main__":
     
 
     #initialise network shape
-    layers = [2, 50, 50, 50, 50, 3]
+    layers = [4, 50, 50, 50, 50, 3]
 
     # %%
     """ADAM"""
