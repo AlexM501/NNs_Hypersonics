@@ -6,6 +6,7 @@
 *.pkl
 
 # Data
+*.csv
 
 # Secrets / editor
 

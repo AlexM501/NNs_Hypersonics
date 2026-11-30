@@ -753,8 +753,8 @@ if __name__ == "__main__":
     
     # Load data relative to this script's folder, independent of the working directory
 
-    u_data = np.loadtxt(os.path.join(data_path, "sol_u.csv"), delimiter=",")
-    v_data = np.loadtxt(os.path.join(data_path, "sol_v.csv"), delimiter=",")
+    with np.load(os.path.join(data_path, "sol.npz")) as sol:   # compressed float64, keys 'u' and 'v'
+        u_data, v_data = sol["u"], sol["v"]
 
     
     x = jnp.linspace(X_LIM[0],X_LIM[1], u_data.shape[0])

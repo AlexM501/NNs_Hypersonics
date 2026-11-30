@@ -118,9 +118,8 @@ plt.xlabel('X')
 
 
 out_dir = Path(__file__).resolve().parent   # save next to this script, not in the working directory
-np.savetxt(out_dir / "sol_u.csv", sol[0], delimiter=",")
-np.savetxt(out_dir / "sol_v.csv", sol[1], delimiter=",")
-print(f"Saved to {out_dir}")
+np.savez_compressed(out_dir / "sol.npz", u=sol[0], v=sol[1])   # compressed float64, keys 'u' and 'v'
+print(f"Saved {out_dir / 'sol.npz'}")
 
 plt.figure(2)
 plt.title('Skin friction coefficient')
