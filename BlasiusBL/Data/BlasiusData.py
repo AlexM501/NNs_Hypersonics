@@ -18,11 +18,11 @@ from pathlib import Path
 
 #Number of grid points in each direction
 
-dx = 0.0001
-dy = 0.0025
-Re = 1000
+dx = 0.0002
+dy = 0.001
+Re = 10000
 
-x_lim, y_lim = [[-0.5,1.5], [0,1]]   #Domain Limits
+x_lim, y_lim = [[-0.5,1.5], [0,0.4]]   #Domain Limits
 
 Nx = int(round((x_lim[1] - x_lim[0]) / dx + 1, 0))
 Ny = int(round((y_lim[1] - y_lim[0])/ dy + 1, 0))
@@ -118,8 +118,9 @@ plt.xlabel('X')
 
 
 out_dir = Path(__file__).resolve().parent   # save next to this script, not in the working directory
-np.savez_compressed(out_dir / "sol.npz", u=sol[0], v=sol[1])   # compressed float64, keys 'u' and 'v'
-print(f"Saved {out_dir / 'sol.npz'}")
+out_file = out_dir / f"sol_Re{Re}.npz"      # Reynolds number in the file name, e.g. sol_Re10000.npz
+np.savez_compressed(out_file, u=sol[0], v=sol[1])   # compressed float64, keys 'u' and 'v'
+print(f"Saved {out_file}")
 
 plt.figure(2)
 plt.title('Skin friction coefficient')

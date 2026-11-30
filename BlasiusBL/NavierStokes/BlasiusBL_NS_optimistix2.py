@@ -55,9 +55,9 @@ jax.config.update("jax_enable_x64", True)
 # Outlet    x=1   : P=0
 
 
-RE = 1000
+RE = 10000
 
-X_LIM, Y_LIM = [-0.5,1.5], [0,1.0]   #Domain Limits
+X_LIM, Y_LIM = [-0.5,1.5], [0,0.4]   #Domain Limits
 
 NADAM = 20000   #Number of ADAM iterations
 N_IN_ADAM = 4000  #Number of col points in ADAM stage
@@ -67,7 +67,7 @@ NBROYDEN = 80000    #Number of broyden iterations
 N_IN_BROYDEN = 14000    #Number of col points in Broyden stage
 X0 = 0.005
 
-PLOT_STRIDE = 20       # post-processing: plot every 20th x-station of the reference grid
+PLOT_STRIDE = 1       # post-processing: plot every x-station of the reference grid
 BATCH_SIZE = 50_000    # post-processing: points per GPU batch for network/residual evaluation
 
 NDATA = 1500
@@ -764,7 +764,11 @@ if __name__ == "__main__":
     
     # Load data relative to this script's folder, independent of the working directory
 
-    with np.load(os.path.join(data_path, "sol.npz")) as sol:   # compressed float64, keys 'u' and 'v'
+    data_file = os.path.join(data_path, f"sol_Re{RE}.npz")   # must match Re used in Data/BlasiusData.py
+    if not os.path.exists(data_file):
+        raise FileNotFoundError(f"No reference data for Re = {RE}: {data_file}. "
+                                f"Run Data/BlasiusData.py with Re = {RE} first.")
+    with np.load(data_file) as sol:   # compressed float64, keys 'u' and 'v'
         u_data, v_data = sol["u"], sol["v"]
 
     
