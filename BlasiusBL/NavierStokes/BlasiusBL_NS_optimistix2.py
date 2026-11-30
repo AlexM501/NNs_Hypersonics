@@ -67,6 +67,9 @@ NBROYDEN = 80000    #Number of broyden iterations
 N_IN_BROYDEN = 14000    #Number of col points in Broyden stage
 X0 = 0.005
 
+PLOT_STRIDE = 20       # post-processing: plot every 20th x-station of the reference grid
+BATCH_SIZE = 50_000    # post-processing: points per GPU batch for network/residual evaluation
+
 NDATA = 1500
 N_CHUNKS = 15
 
@@ -534,39 +537,49 @@ def save_fig(name, dpi=200):
     plt.close()
 
 
+def batched_eval(fn, params, x, y, bs=BATCH_SIZE):
+    """Evaluate a pointwise fn(params, x, y) over many points in chunks of bs,
+    so only one chunk's intermediates (e.g. jacfwd tangents) are on the GPU at once."""
+    f = jit(vmap(fn, (None, 0, 0)))
+    return jnp.concatenate([f(params, x[i:i + bs], y[i:i + bs])
+                            for i in range(0, x.shape[0], bs)])
+
+
 def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
 
-    #Test Domain
+    params = out.params['net']
 
-    dx = X[:,0][1] - X[:,0][0]
-    dy = Y[0,:][1] - Y[0,:][0]
-    
-    u_pred = predict_y(out.params['net'], x_star, y_star)
+    # Full-resolution wall coordinates for the skin-friction plot (1D, cheap)
+    x_full = X[:, 0]
 
-    # Error over the sub-domain x in [0.1, 1], y in [0, 0.4] (excludes leading edge and upstream)
-    X_ERR, Y_ERR = [0.1, 1.0], [0.0, 0.4]
+    # Error over the sub-domain x in [X0, 1], y in [0, 0.4] (excludes leading edge and upstream)
+    X_ERR, Y_ERR = [X0, 1.0], [0.0, 0.4]
     mask = ((x_star >= X_ERR[0]) & (x_star <= X_ERR[1]) &
             (y_star >= Y_ERR[0]) & (y_star <= Y_ERR[1]))
     x_sub, y_sub, u_sub = x_star[mask], y_star[mask], u_star[mask]
 
-    u_pred_sub = predict_y(out.params['net'], x_sub, y_sub)
+    u_pred_sub = batched_eval(net_u, params, x_sub, y_sub)
     err_u_sub = jnp.linalg.norm(u_sub[:, 0] - u_pred_sub[:, 0]) / jnp.linalg.norm(u_sub[:, 0])
     err_v_sub = jnp.linalg.norm(u_sub[:, 1] - u_pred_sub[:, 1]) / jnp.linalg.norm(u_sub[:, 1])
     print('Error u : %e' % (err_u_sub))
     print('Error v : %e' % (err_v_sub))
-    
-     
+
+    # Coarse grid for plotting: every PLOT_STRIDE-th station in x, all points in y
+    u_ = u_star[:, 0].reshape(X.shape)[::PLOT_STRIDE]
+    v_ = u_star[:, 1].reshape(X.shape)[::PLOT_STRIDE]
+    X, Y = X[::PLOT_STRIDE], Y[::PLOT_STRIDE]
+    x_star, y_star = X.ravel(), Y.ravel()
+
+    u_pred = batched_eval(net_u, params, x_star, y_star)
+
     epochs = jnp.arange(out.epoch)
-    
-    u_ = u_star[:, 0].reshape(X.shape)
-    v_ = u_star[:, 1].reshape(X.shape)
-    
+
     u_pred_grid = u_pred[:, 0].reshape(X.shape)
     v_pred_grid = u_pred[:, 1].reshape(X.shape)
     p_pred_grid = u_pred[:, 2].reshape(X.shape)
 
-    u_error_grid =   jnp.sqrt((u_star[:, 0].reshape(X.shape) - u_pred_grid)**2)
-    v_error_grid =   jnp.sqrt((u_star[:, 1].reshape(X.shape) - v_pred_grid)**2)
+    u_error_grid =   jnp.abs(u_ - u_pred_grid)
+    v_error_grid =   jnp.abs(v_ - v_pred_grid)
     
     plt.figure(1)
     plt.plot(epochs, out.loss_d)
@@ -659,11 +672,9 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
     plt.figure(7)
     plt.title("skin friction")
 
-    x_grid = X[:, 0]                    # 1D x coordinates of the grid
-    idx_ = round( (0-X_LIM[0]) / dx)    # index of the leading edge (x = 0)
-    x_wall = x_grid[idx_+1:]            # plate only, skip x = 0 (singular)
+    x_wall = x_full[x_full > 0]         # plate only (full resolution), skip x = 0 (singular)
 
-    plt.plot(x_wall, skin_cf(out.params['net'], x_wall)*(np.sqrt(RE*x_wall)), label='ML Pred')
+    plt.plot(x_wall, skin_cf(params, x_wall)*(np.sqrt(RE*x_wall)), label='ML Pred')
     plt.plot(x_wall, 0.664*jnp.ones_like(x_wall), label='Exact')
     plt.xlabel('x')
     plt.ylabel(r'$cf * \sqrt{Re/x}$')
@@ -698,7 +709,7 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
 
     # Continuity Error Plot
 
-    cont_e = vmap(residualcont, (None, 0, 0))(out.params['net'], x_star, y_star).reshape(X.shape)
+    cont_e = batched_eval(residualcont, params, x_star, y_star).reshape(X.shape)
 
     plt.figure(11)
     plt.title('Cont error')
@@ -712,7 +723,7 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
 
         return jnp.mean(residual(params, x, y)) **2
 
-    cont_p = vmap(resplot, (None, 0, 0))(out.params['net'], x_star, y_star).reshape(X.shape)
+    cont_p = batched_eval(resplot, params, x_star, y_star).reshape(X.shape)
 
     plt.figure(12)
     plt.title('Physics error')
@@ -794,7 +805,7 @@ if __name__ == "__main__":
     # %%
     """Post process"""
     
-    #save_state("opt_NS.pkl", out)
+    save_state("opt_NS.pkl", out)
     post_process(out, x_star, y_star, u_star, X, Y, plotcols=False)
 
 # %%
