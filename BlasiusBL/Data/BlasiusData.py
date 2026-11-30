@@ -18,8 +18,8 @@ from pathlib import Path
 
 #Number of grid points in each direction
 
-dx = 0.0002
-dy = 0.005
+dx = 0.0001
+dy = 0.0025
 Re = 1000
 
 x_lim, y_lim = [[-0.5,1.5], [0,1]]   #Domain Limits

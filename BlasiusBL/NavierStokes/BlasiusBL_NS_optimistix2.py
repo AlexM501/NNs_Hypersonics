@@ -59,11 +59,11 @@ RE = 1000
 
 X_LIM, Y_LIM = [-0.5,1.5], [0,1.0]   #Domain Limits
 
-NADAM = 100 #20000   #Number of ADAM iterations
+NADAM = 20000   #Number of ADAM iterations
 N_IN_ADAM = 4000  #Number of col points in ADAM stage
-LR_NET, LR_LAM, LR_END = 5e-4, 1e-6, 1e-7
+LR_NET, LR_END = 5e-3, 1e-5
 
-NBROYDEN = 100 # 60000    #Number of broyden iterations
+NBROYDEN = 80000    #Number of broyden iterations
 N_IN_BROYDEN = 14000    #Number of col points in Broyden stage
 X0 = 0.005
 
@@ -137,13 +137,6 @@ def init_network_params(sizes, key):
         random_layer_params(m, n, k, 2.0 / (jnp.sqrt(m + n)))
         for m, n, k in zip(sizes[:-1], sizes[1:], keys)
     ]
-
-def init_dynamic_weights(N_f):
-    
-    # Residual loss weights
-    lambda_f = jnp.ones((3, N_f))
-    
-    return lambda_f
 
 @jit
 def predict(params, X):
@@ -325,26 +318,20 @@ def residual(params, x, y):
 
         # In stretched variables res1 and res3 are unchanged, but the v-momentum
         # residual is O(1/sqrt(Re)); multiply by sqrt(Re) so it is O(1) like the others.
+        res2 = SQRE * res2
 
         return jnp.array([res1, res2, res3])
 
 @jit
-def loss_ff(params, x_f, y_f, lambda_f):
+def loss_ff(params, x_f, y_f):
     """
-    Residual of NS equations
+    Residual of NS equations: sum of the mean-squared u-momentum,
+    v-momentum and continuity residuals.
     """
-    
-    #gradient functions
 
     res = jax.vmap(residual, in_axes=(None, 0, 0))(params, x_f, y_f)
 
-    loss_momu = jnp.mean((lambda_f[0] * res[:, 0])**2)
-    loss_momv = jnp.mean((lambda_f[1] * res[:, 1])**2)
-    loss_cont = jnp.mean((lambda_f[2] * res[:, 2])**2)   
-
-    raw = jnp.sum(jnp.mean(res**2, axis=0))          
-                                                         
-    return loss_momu + loss_momv + loss_cont, raw
+    return jnp.sum(jnp.mean(res**2, axis=0))
 
 def residualcont(params, x, y):
     
@@ -370,22 +357,15 @@ def predict_y(params, x, y):
     
     return u_pred
 
-def make_adam(lr_net, lr_lam, end_value, decay_steps):
+def make_adam(lr_net, end_value, decay_steps):
 
-    def labels(params):
-        return {'net': tree_util.tree_map(lambda _: 'net', params['net']),
-                'lambda_f': 'lam'}
-
-    # lr(step) = lr_net * decay_rate ** (step / decay_steps)
+    # Linear decay from lr_net to end_value over decay_steps
     lr_sched = optax.linear_schedule(
-        init_value=lr_net, 
+        init_value=lr_net,
         end_value=end_value,
         transition_steps=decay_steps)
 
-    return optax.multi_transform(
-        {'net': optax.adam(lr_sched),                                # descent, decaying LR
-         'lam': optax.chain(optax.adam(lr_lam), optax.scale(-1.0))}, # ascent, constant LR
-        labels)   
+    return optax.adam(lr_sched)
 
 
 
@@ -395,7 +375,7 @@ def make_adam(lr_net, lr_lam, end_value, decay_steps):
 @partial(jit, static_argnames='optimizer')
 def step_adam(opt_state, params, x_f, y_f, optimizer, it):
     
-    """One SA-PINN step: minimise over network params, maximise over lambdas."""
+    """One Adam step on the network parameters."""
 
     def total_loss(params, it):
         a = 1000
@@ -405,8 +385,8 @@ def step_adam(opt_state, params, x_f, y_f, optimizer, it):
         bias_d = 1 / (1 + b)
         
         ld = loss_df(params['net'])*W_BC
-        lp_w, lp = loss_ff(params['net'], x_f, y_f, params['lambda_f'])
-        return ld*bias_d + lp_w*bias_f, (ld, lp)                # (value to differentiate, aux)
+        lp = loss_ff(params['net'], x_f, y_f)
+        return ld*bias_d + lp*bias_f, (ld, lp)                  # (value to differentiate, aux)
 
     (_, (ld, lp)), grads = value_and_grad(total_loss, has_aux=True)(params, it)  #pass unweighted loss
     updates, opt_state = optimizer.update(grads, opt_state, params)
@@ -414,7 +394,7 @@ def step_adam(opt_state, params, x_f, y_f, optimizer, it):
     return params, opt_state, ld, lp
 
 # ---------------------------------------------------------
-# (optimistix SSBroyden)
+# (optimistix SSBFGS)
 # ---------------------------------------------------------
 
 class BFGSBacktracking(optx.AbstractSSBFGS):
@@ -457,16 +437,14 @@ def train_optimistix(x_f, y_f, nIter, state):
 
     def total_loss(params, args):
         
-        lambda_f, x_f, y_f = args
+        x_f, y_f = args
 
         ld = loss_df(params)*W_BC
-        _, lp = loss_ff(params, x_f, y_f, lambda_f)
+        lp = loss_ff(params, x_f, y_f)
 
         return ld + lp, (ld, lp)
 
-    # SA weights are unused 
-    lambda_f = jnp.ones((3, x_f.shape[0]))
-    args = (lambda_f, x_f, y_f)
+    args = (x_f, y_f)
 
     for c in range(N_CHUNKS):      # chunks only to print progress; each restarts the Hessian approx.
             sol = optx.minimise(total_loss, solver, y0=params['net'], args=args,
@@ -477,7 +455,7 @@ def train_optimistix(x_f, y_f, nIter, state):
             steps = int(sol.stats['num_steps'])
             epoch += steps
 
-            print(f"  ssbroyden {c + 1:3d}/{N_CHUNKS}  steps {steps:5d}"
+            print(f"  ssbfgs {c + 1:3d}/{N_CHUNKS}  steps {steps:5d}"
                   f"  loss p{lp:.3e} loss d{ld:.3e}")
 
             # Hold the chunk's loss constant over every step it took
@@ -494,10 +472,10 @@ def train_optimistix(x_f, y_f, nIter, state):
 # Training function
 # ---------------------------------------------------------
 
-def train_adam(lr_net, lr_lam, end_value, nIter):
-    
+def train_adam(lr_net, end_value, nIter):
 
-    optimizer = make_adam(lr_net, lr_lam, end_value, decay_steps=nIter)
+
+    optimizer = make_adam(lr_net, end_value, decay_steps=nIter)
 
     # Move collocation points to the device once, instead of a host->device copy every step
     x_f, y_f = generate_cols(N_IN_ADAM)
@@ -506,9 +484,7 @@ def train_adam(lr_net, lr_lam, end_value, nIter):
     
     key_net = random.PRNGKey(1234)
 
-    lambda_f = init_dynamic_weights(N_IN_ADAM)
-    params = {'net': init_network_params(layers, key_net),
-            'lambda_f': lambda_f}
+    params = {'net': init_network_params(layers, key_net)}
     opt_state = optimizer.init(params)
   
     list_d, list_f = [], []
@@ -779,8 +755,7 @@ if __name__ == "__main__":
 
     u_data = np.loadtxt(os.path.join(data_path, "sol_u.csv"), delimiter=",")
     v_data = np.loadtxt(os.path.join(data_path, "sol_v.csv"), delimiter=",")
-    
-    #Domain of solution is [1,0.2]
+
     
     x = jnp.linspace(X_LIM[0],X_LIM[1], u_data.shape[0])
     y = jnp.linspace(Y_LIM[0],Y_LIM[1], u_data.shape[1])
@@ -809,7 +784,7 @@ if __name__ == "__main__":
 
     # %%
     """ADAM"""
-    out = train_adam(lr_net=LR_NET, lr_lam=LR_LAM, end_value=LR_END, nIter=NADAM)
+    out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM)
 
     # %%
     """SSBROYDEN"""
