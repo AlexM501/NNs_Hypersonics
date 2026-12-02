@@ -36,7 +36,7 @@ A = float(np.sqrt(GAMMA*R*T0))
 
 U0 = MA*A
 
-X_LIM, Y_LIM = [-0.5, 1],[0, 0.02]  
+X_LIM, Y_LIM = [-0.5, 1],[0, 0.04]  
 
 L = X_LIM[1]   #Plate length
 
