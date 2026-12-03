@@ -30,8 +30,6 @@ T0 = 300 #K
 RHO0 = 1  #kgm^-3
 P0 = RHO0 * R * T0 
 
-PINF = 1 / (GAMMA*MA**2)  # non dimensional free-stream pressure
-
 A = float(np.sqrt(GAMMA*R*T0))
 
 U0 = MA*A
@@ -70,13 +68,12 @@ BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residu
 NDATA = 1500
 N_CHUNKS = 15
 
-W_BC = 10.0   #Weight penalty of boundary conditios
-WIND_UP = 2000   #Determines how quickly physics is added to loss funciton
+W_BC = 1000   #Weight penalty of boundary conditions
+WIND_UP = 3000   #Determines how quickly physics is added to loss funciton
 
 HERE = Path(__file__).resolve().parent
 PLOT_DIR = HERE / "plots"
 
-jax.config.update("jax_enable_x64", True)
 
 
 # %%
@@ -111,8 +108,12 @@ def prim(params, xy):
         Predict the physical solution (u, v, rho, T) at one point (x, y).
     
         Internally the network sees the stretched coordinate Y = sqrt(Re) y and
-        outputs (u / uinf, v * SQRT(RE) / uinf, ln(rho/rho0), ln(T/T0) ) which are all O(1) in the
-        boundary layer.
+        outputs (u / uinf, v * SQRT(RE) / uinf, ln(rho/rho0) / Ma^2, ln(T/T0) / Ma^2 ) which are all
+        O(1) in the boundary layer.
+
+        rho = exp(Ma^2 o2), T = exp(Ma^2 o3)  (low-Mach parametrisation, as in pinn_cavity_re100.py)
+        so p = rho T / (gamma Ma^2) ~ PINF + (o2 + o3) / gamma, and grad p = O(1) for O(1) outputs:
+        the 1/(gamma Ma^2) in the equation of state no longer amplifies network errors.
     """
 
     Y = jnp.sqrt(RE) * xy[1]
@@ -123,7 +124,7 @@ def prim(params, xy):
 
     o = mlp(params, x_con)
 
-    return jnp.array([o[0], o[1] / SQRE , jnp.exp(o[2]), jnp.exp(o[3])])  
+    return jnp.array([o[0], o[1] / SQRE , jnp.exp(MA**2 * o[2]), jnp.exp(MA**2 * o[3])])
 
 # ---------------------------------------------------------------- PDE
 def fluxes(params, xy):
@@ -144,18 +145,24 @@ def fluxes(params, xy):
 
 
 
-    kappa = mu / ((GAMMA - 1.0) * MA**2 * RE * PR)   
-    p = rho * T / (GAMMA * MA **2)
-    rhoE = p / (GAMMA - 1.0) + 0.5 * rho * (u**2 + v**2)
+    # Pressure scaled by p0 = rho0 R T0 (p_inf = 1). Momentum scaled by rho0 U0^2 / L, so the
+    # pressure gradient carries 1/(gamma Ma^2); with rho, T = exp(Ma^2 o) this term is O(1).
+    # Energy scaled by p0 U0 / L (= old energy eqn x gamma Ma^2): enthalpy convection and
+    # conduction are O(1), kinetic energy and viscous work are O(Ma^2).
+    c = GAMMA * MA**2
+    kappa = GAMMA * mu / ((GAMMA - 1.0) * RE * PR)
+    p = rho * T
+    h = GAMMA / (GAMMA - 1.0) * p                     # enthalpy per unit volume, units of p0
+    ke = 0.5 * rho * (u**2 + v**2)                    # kinetic energy, units of rho0 U0^2
 
     Fx = jnp.array([rho * u,
-                    rho * u * u + p - txx,
+                    rho * u * u + p / c - txx,
                     rho * u * v - txy,
-                    (rhoE + p) * u - u * txx - v * txy - kappa * Tx])
+                    h * u + c * (ke * u - u * txx - v * txy) - kappa * Tx])
     Fy = jnp.array([rho * v,
                     rho * u * v - txy,
-                    rho * v * v + p - tyy,
-                    (rhoE + p) * v - u * txy - v * tyy - kappa * Ty])
+                    rho * v * v + p / c - tyy,
+                    h * v + c * (ke * v - u * txy - v * tyy) - kappa * Ty])
     return jnp.stack([Fx, Fy])
 
 @jit
@@ -184,29 +191,35 @@ def loss_df(params, bc):
     g_sym, g_top, g_wall = g(params, SYM), g(params, TOP), g(params, WALL)    # du/dy
 
 
+    # rho and T deviate from 1 by O(Ma^2), so their conditions are written in units of Ma^2
+    # (i.e. on the O(1) network outputs). y-derivatives are taken w.r.t. Y = sqrt(Re) y, so
+    # they are O(1) inside the boundary layer instead of O(sqrt(Re)).
+    M2 = MA**2
+    dY = lambda gg, i: gg[:, i, 1] / SQRE
+
     loss_bc = (
-      jnp.mean((q_in[:, 0] - 1.0) ** 2          # u = 1
-               + q_in[:, 1] ** 2                # v = 0
-               + (q_in[:, 2] - 1.0) ** 2        # rho = 1
-               + (q_in[:, 3] - 1.0) ** 2)       # T = 1
+      jnp.mean((q_in[:, 0] - 1.0) ** 2                  # u = 1
+               + q_in[:, 1] ** 2                        # v = 0
+               + ((q_in[:, 2] - 1.0) / M2) ** 2         # rho = 1
+               + ((q_in[:, 3] - 1.0) / M2) ** 2)        # T = 1
 
-    + jnp.mean(q_sym[:, 1] ** 2                 # v = 0
-               + g_sym[:, 0, 1] ** 2            # du/dy = 0
-               + g_sym[:, 2, 1] ** 2            # drho/dy = 0
-               + g_sym[:, 3, 1] ** 2)           # dT/dy = 0
+    + jnp.mean(q_sym[:, 1] ** 2                         # v = 0
+               + dY(g_sym, 0) ** 2                      # du/dy = 0
+               + (dY(g_sym, 2) / M2) ** 2               # drho/dy = 0
+               + (dY(g_sym, 3) / M2) ** 2)              # dT/dy = 0
 
-    + jnp.mean((q_top[:, 2] * q_top[:, 3] - 1.0) ** 2   # p = p_inf
-               + g_top[:, 0, 1] ** 2
-               + g_top[:, 1, 1] ** 2           
-               + g_top[:, 3, 1] ** 2)
+    + jnp.mean(((q_top[:, 2] * q_top[:, 3] - 1.0) / M2) ** 2   # p = p_inf
+               + dY(g_top, 0) ** 2                      # du/dy = 0
+               + dY(g_top, 1) ** 2                      # dv/dy = 0
+               + (dY(g_top, 3) / M2) ** 2)              # dT/dy = 0
 
-    + jnp.mean((q_out[:, 2] * q_out[:, 3] - 1.0) ** 2)  # p = p_inf
+    + jnp.mean(((q_out[:, 2] * q_out[:, 3] - 1.0) / M2) ** 2)  # p = p_inf
     )
 
     if AdiabaticWall:
-        loss_bc += jnp.mean(q_wall[:, 0]**2 + q_wall[:, 1]**2 + g_wall[:, 3, 1]**2)
+        loss_bc += jnp.mean(q_wall[:, 0]**2 + q_wall[:, 1]**2 + (dY(g_wall, 3) / M2)**2)
     else:
-        loss_bc += jnp.mean(q_wall[:, 0]**2 + q_wall[:, 1]**2 + (q_wall[:, 3] - T_WALL / T0)**2)
+        loss_bc += jnp.mean(q_wall[:, 0]**2 + q_wall[:, 1]**2 + ((q_wall[:, 3] - T_WALL / T0) / M2)**2)
 
     return loss_bc
 
@@ -310,7 +323,7 @@ def step_adam(opt_state, params, xy, bc, optimizer, it):
         lp = loss_ff(params, xy)
         return ld*bias_d + lp*bias_f, (ld, lp)                  # (value to differentiate, aux)
 
-    (_, (ld, lp)), grads = value_and_grad(total_loss, has_aux=True)(params, it)  #pass unweighted loss
+    (_, (ld, lp)), grads = value_and_grad(total_loss, has_aux=True)(params, it)  #pass unbiased loss
     updates, opt_state = optimizer.update(grads, opt_state, params)
     params = optax.apply_updates(params, updates)
     return params, opt_state, ld, lp
