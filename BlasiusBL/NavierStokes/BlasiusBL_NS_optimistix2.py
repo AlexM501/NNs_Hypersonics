@@ -519,86 +519,6 @@ def train_adam(lr_net, end_value, nIter):
     return TrainOutput(params, opt_state, epoch, loss_d, loss_f)
 
 # ---------------------------------------------------------
-# Solver for Compressible - copied from Author
-# ---------------------------------------------------------
-
-
-def sysFG(eta,u):
-    global Pr, gamma, Me, omega, theta, viscosity_model
-    # Initial conditions
-    f = np.array([u[0],u[1],u[2]]) # f, f', f''
-    g = np.array([u[3],u[4]]) # g, g'
-    
-    T_ratio = g[0] + 0.5*(Me**2.0)*(gamma-1.0)*(g[0]-f[1]**2.0)
-    
-    if viscosity_model == 'Sutherland':
-        invC = (T_ratio**(-0.5))*((T_ratio+theta)/(1.0+theta))
-    elif viscosity_model == 'Power law':
-        invC = T_ratio**(1.0-omega) # Power law
-
-    K = ((2.0*(gamma-1.0)*Me**2.0)/(2.0+(gamma-1.0)*Me**2.0)) # coefficient ue^2/(h0)e^2 in the energy equation
-
-    # System of 1st order ODEs
-    df1 = f[1]
-    df2 = f[2]
-    df3 = -invC*f[0]*f[2]
-    dg1 = g[1]
-    dg2 = -Pr*invC*f[0]*g[1] - K*(Pr-1.0)*f[2]*(f[2]-invC*f[0]*f[1])
-
-    return np.array([df1,df2,df3,dg1,dg2])
-#=====================================================
-def RK4_FG(y):
-    global n, h, eta
-
-    for i in range(0,n):
-        k1=h*sysFG(eta[i], y[i,:])
-        k2=h*sysFG(eta[i]+0.5*h, y[i,:]+0.5*k1)
-        k3=h*sysFG(eta[i]+0.5*h, y[i,:]+0.5*k2)
-        k4=h*sysFG(eta[i]+h, y[i,:]+k3)
-        y[i+1,:]=y[i,:] + (1.0/6.0)*(k1+2.0*k2+2.0*k3+k4)
-
-    return y
-#=====================================================
-def nonlinear_FG(solverInput):
-    if wall_temperature_BC_type == 'Dirichlet':
-        f20, g1_wall = solverInput   # unknown: wall heat flux g'(0)
-        g0_wall = g00                # fixed wall temperature (global)
-    elif wall_temperature_BC_type == 'Neumann':
-        f20, g0_wall = solverInput   # unknown: wall temperature g(0)
-        g1_wall = g10                # fixed wall heat flux (global)
-
-    u = np.zeros((n+1,m+2))
-    u[0,:] = np.array([f00,f10,f20,g0_wall,g1_wall])
-
-    u = RK4_FG(u)
-
-    if wall_temperature_BC_type == 'Dirichlet':
-        return (u[n,1] - f1inf, u[n,3] - g0inf)
-    elif wall_temperature_BC_type == 'Neumann':
-        return (u[n,1] - f1inf, u[n,3] - g0inf)
-#=====================================================
-def update_FG(f20,g0):
-    if wall_temperature_BC_type == 'Dirichlet':
-        g0_wall, g1_wall = g00, g0
-    elif wall_temperature_BC_type == 'Neumann':
-        g0_wall, g1_wall = g0, g10
-
-    u = np.zeros((n+1,m+2))
-    u[0,:] = np.array([f00,f10,f20,g0_wall,g1_wall])
-    u = RK4_FG(u)
-
-    f = np.empty((n+1,m)) # f, f', f''
-    for i in range(0,m):
-        f[:,i] = u[:,i]
-    
-    g = np.empty((n+1,m-1)) # g, g'
-    for i in range(m,m+2):
-        g[:,i-m] = u[:,i]
-
-    return (f, g)
-#=====================================================
-
-# ---------------------------------------------------------
 # Post-processing
 # ---------------------------------------------------------
 
@@ -623,6 +543,33 @@ def batched_eval(fn, params, x, y, bs=BATCH_SIZE):
     f = jit(vmap(fn, (None, 0, 0)))
     return jnp.concatenate([f(params, x[i:i + bs], y[i:i + bs])
                             for i in range(0, x.shape[0], bs)])
+
+
+def integrated_error(u_error_grid, v_error_grid, X, Y, name="IntegratedError.png"):
+    """Integrate the squared u and v errors across the boundary layer at each x-station,
+    E_u(x) = int (u - u_hat)^2 dy,  E_v(x) = int (v - v_hat)^2 dy  (trapezoidal rule),
+    and plot both against x. Grids are (nx, ny) with indexing='ij'."""
+    x_grid = np.asarray(X[:, 0])
+    y_grid = np.asarray(Y[0, :])
+    dy = np.diff(y_grid)                                     # (ny-1,), allows non-uniform y
+
+    def int_y(err):
+        e2 = np.asarray(err) ** 2
+        return 0.5 * np.sum((e2[:, 1:] + e2[:, :-1]) * dy, axis=1)
+
+    E_u, E_v = int_y(u_error_grid), int_y(v_error_grid)
+
+    plt.figure()
+    plt.title('Wall-normal integrated squared error')
+    plt.plot(x_grid, E_u, label=r'$\int (u-\hat{u})^2\,dy$')
+    plt.plot(x_grid, E_v, label=r'$\int (v-\hat{v})^2\,dy$')
+    plt.yscale('log')
+    plt.xlabel('x')
+    plt.ylabel('Integrated error')
+    plt.legend()
+    save_fig(name)
+
+    return E_u, E_v
 
 
 def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
@@ -723,7 +670,9 @@ def post_process(out, x_star, y_star, u_star, X, Y, plotcols):
     plt.ylabel('Y') 
     plt.xlabel('X') 
     save_fig("V_error.png")
-    
+
+    integrated_error(u_error_grid, v_error_grid, X, Y)
+
     
     num = 10
     slices = np.linspace(0.1, X_LIM[1], num)  
