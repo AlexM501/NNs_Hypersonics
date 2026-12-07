@@ -5,9 +5,11 @@ __pycache__/
 
 # Training outputs
 *.pkl
+*.npy
 
 # Data
 *.csv
+*.npy
 
 # Secrets / editor
 
