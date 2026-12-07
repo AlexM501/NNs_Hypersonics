@@ -35,7 +35,7 @@ P0 = RHO0 / (MA**2 * GAMMA)     # 71.43
 TINF =  P0 / RHO0  
 
 
-X_LIM, Y_LIM = [-0.5, 1.5],[0, 0.02]  
+X_LIM, Y_LIM = [-0.5, 1.5],[0, 0.4]  
 
 AdiabaticWall = True
 T_WALL = 300 #K only used if AdiabaticWall is false
@@ -45,22 +45,21 @@ SQRE = float(np.sqrt(RE))
 
 # ---------------------------------------------------------------- SETUP
 
-LAYERS = [4, 50, 50, 50, 50, 50, 4]
+LAYERS = [2, 50, 50, 50, 50, 50, 4]
 
 YSCALE = 10.0
-NADAM = 30000   #Number of ADAM iterations
+NADAM = 40000   #Number of ADAM iterations
 N_IN_ADAM = 4000  #Number of col points in ADAM stage
 LR_NET, LR_END = 5e-3, 1e-5
 
-NBROYDEN = 80000   #Number of broyden iterations
-N_IN_BROYDEN = 12000    #Number of col points in Broyden stage
+NBROYDEN = 100000   #Number of broyden iterations
+N_IN_BROYDEN = 20000    #Number of col points in Broyden stage
 X0 = 0.005
 
 PLOT_STRIDE = 1       # post-processing: plot every x-station of the reference grid
 BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residual evaluation
 
-NDATA = 1500
-N_CHUNKS = 15
+NDATA = 2000
 
 W_BC = 1000   #Weight penalty of boundary conditions
 WIND_UP = 3000   #Determines how quickly physics is added to loss funciton
@@ -115,7 +114,7 @@ def prim(params, xy):
 
     s = jnp.sqrt(0.5 * (xy[0] + jnp.sqrt(xy[0]**2 + 1e-4)))     # smooth sqrt(max(x, 0))
      
-    x_con = jnp.array([xy[0], Y / YSCALE, s, jnp.tanh(Y / (5.0 * s))])     # combine x and Y into one input vector
+    x_con = jnp.array([xy[0], Y / YSCALE])     # combine x and Y into one input vector
 
     o = mlp(params, x_con)
 
@@ -338,7 +337,8 @@ class BFGSBacktracking(optx.AbstractSSBFGS):
         self.verbose = optx.BFGS(rtol=rtol, atol=atol, verbose=verbose).verbose
 
 
-def train_optimistix(xy, bc, nIter, state, print_every=500):
+def train_optimistix(xy, bc, nIter, state, print_every=500,
+                     save_every=5000, save_path="opt_NS.pkl"):
     """SSBFGS stage, driven step by step so the Hessian approximation is built up over the
     whole run (calling optx.minimise in chunks resets it to the identity every chunk, and the
     line search then spends ~40 rejected steps finding the step scale again).
@@ -369,26 +369,37 @@ def train_optimistix(xy, bc, nIter, state, print_every=500):
         done, result = solver.terminate(total_loss, params, args, options, s, tags)
         return params, s, aux, done
 
+
     list_d, list_f = [], []
+
+    def snapshot():
+        """Current state: best params so far (BestSoFarMinimiser) and the full loss history."""
+        return TrainOutput(
+            s.best_y, opt_state, epoch + len(list_d),
+            np.concatenate([np.asarray(loss_d, dtype=float), np.asarray(jnp.stack(list_d))]),
+            np.concatenate([np.asarray(loss_f, dtype=float), np.asarray(jnp.stack(list_f))]))
+
+    last_saved = 0
     for it in range(nIter):
         params, s, (ld, lp), done = step(params, s, args)
         list_d.append(ld)
         list_f.append(lp)
 
+        # Checkpoint every save_every accepted steps (rejected line-search trials don't count)
+        n_acc = int(s.state.num_accepted_steps)
+        if n_acc >= last_saved + save_every:
+            last_saved = n_acc - n_acc % save_every
+            save_state(save_path, snapshot())
+
         if it % print_every == 0 or it == nIter - 1:
-            n_acc = int(s.state.num_accepted_steps)
             print(f"  ssbfgs step {it:6d}  accepted {n_acc:6d}  "
                   f"loss p {float(lp):.5e}  loss d {float(ld):.5e}")
+
         if done:
             print(f"  converged after {it + 1} steps")
             break
 
-    params = s.best_y                                   # lowest loss seen (BestSoFarMinimiser)
-    epoch += len(list_d)
-    loss_d = np.concatenate([np.asarray(loss_d, dtype=float), np.asarray(jnp.stack(list_d))])
-    loss_f = np.concatenate([np.asarray(loss_f, dtype=float), np.asarray(jnp.stack(list_f))])
-
-    return TrainOutput(params, opt_state, epoch, loss_d, loss_f)
+    return snapshot()
 
 # ---------------------------------------------------------
 # Training function
@@ -613,8 +624,8 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     # ---- PDE residuals, one plot per equation (log scale)
     res = batched(residual_batch, params, X_star).reshape(*shape, 4)
     for k, eqn in enumerate(EQNS):
-        plot_field(X, Y, np.log10(np.abs(res[..., k]) + 1e-16), f"Residual: {eqn}",
-                   f"Residual_{eqn}.png", r"$\log_{10}|r|$")
+        plot_field(X, Y, np.log10(np.asarray(res[..., k]) ** 2 + 1e-32), f"Squared residual: {eqn}",
+                   f"Res_{eqn}.png", r"$\log_{10} r^2$")
 
     # ---- Training points (optional)
     if cols is not None:
