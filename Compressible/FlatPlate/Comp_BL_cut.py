@@ -35,7 +35,7 @@ P0 = RHO0 / (MA**2 * GAMMA)     # 71.43
 TINF =  P0 / RHO0  
 
 
-X0 = 0.005    
+X0 = 0.05  
 X_LIM, Y_LIM = [X0, 1.5],[0, 0.4]
 
 AdiabaticWall = True
@@ -46,9 +46,9 @@ SQRE = float(np.sqrt(RE))
 
 # ---------------------------------------------------------------- SETUP
 
-LAYERS = [2, 50, 50, 50, 50, 50, 4]
+LAYERS = [4, 50, 50, 50, 50, 50, 4]
 
-YSCALE = 10.0
+YSCALE = 5
 NADAM = 40000   #Number of ADAM iterations
 N_IN_ADAM = 4000  #Number of col points in ADAM stage
 LR_NET, LR_END = 5e-3, 1e-5
@@ -114,7 +114,7 @@ def prim(params, xy):
 
     s = jnp.sqrt(0.5 * (xy[0] + jnp.sqrt(xy[0]**2 + 1e-4)))     # smooth sqrt(max(x, 0))
      
-    x_con = jnp.array([xy[0], Y / YSCALE])     # combine x and Y into one input vector
+    x_con = jnp.array([x, Y / YSCALE, s, jnp.tanh(Y / (5.0 * s))])     # combine x and Y into one input vector
 
     o = mlp(params, x_con)
 
@@ -251,9 +251,9 @@ def viscosity(T_p):
 
     return mu
 
-def generate_cols(ncols):
+def generate_cols(ncols, seed):
         
-    s = lhs(2, samples=ncols)           # uniform in [0,1]^2
+    s = lhs(2, samples=ncols, seed=seed)           # uniform in [0,1]^2
     
     X_f_train = np.zeros((ncols,2), dtype='float64')
     
@@ -410,7 +410,7 @@ def train_adam(lr_net, end_value, nIter, bc):
     optimizer = make_adam(lr_net, end_value, decay_steps=nIter)
 
     # Move collocation points to the device once, instead of a host->device copy every step
-    xy = generate_cols(N_IN_ADAM)
+    xy = generate_cols(N_IN_ADAM, seed=0)
 
     #---Initizialise weights---
     
@@ -437,7 +437,7 @@ def train_adam(lr_net, end_value, nIter, bc):
 
         if it % 10 ==0:
 
-            xy = generate_cols(N_IN_ADAM)     # resample collocation points
+            xy = generate_cols(N_IN_ADAM, seed=0)     # resample collocation points
 
             pbar.set_postfix({'Loss (physics)': f"{float(lp):.5e}",
                               'Loss (data)':    f"{float(ld):.5e}"})
@@ -595,13 +595,12 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     plt.legend(loc="lower left")
     save_fig("ModelPerformance.png")
 
-    # ---- PINN, reference and error fields (same colour limits for PINN and reference)
+    # ---- PINN, reference and error fields (each coloured by its own min/max)
     P = q_pred.reshape(*shape, 4)
     R = q_ref.reshape(*shape, 4)
     for k, (name, lab) in enumerate(zip(NAMES, LABELS)):
-        lo, hi = np.nanmin(R[..., k]), np.nanmax(R[..., k])
-        plot_field(X, Y, P[..., k], f"PINN {name}", f"{name}_PINN.png", lab, lo, hi)
-        plot_field(X, Y, R[..., k], f"Similarity {name}", f"{name}_ref.png", lab, lo, hi)
+        plot_field(X, Y, P[..., k], f"PINN {name}", f"{name}_PINN.png", lab)
+        plot_field(X, Y, R[..., k], f"Similarity {name}", f"{name}_ref.png", lab)
         E = np.abs(P[..., k] - R[..., k])
         plot_field(X, Y, E, f"|error| {name}", f"{name}_error.png", lab, 0.0, np.nanquantile(E, 0.99))
 
@@ -683,7 +682,7 @@ if __name__ == "__main__":
 
     # %%
     """SSBROYDEN"""
-    xy_f = generate_cols(N_IN_BROYDEN)
+    xy_f = generate_cols(N_IN_BROYDEN, seed=0)
     out = train_optimistix(xy_f, BC, nIter=NBROYDEN, state=out)
 
     # %%
