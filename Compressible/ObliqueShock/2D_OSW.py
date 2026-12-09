@@ -36,20 +36,20 @@ X_LIM, Y_LIM = [0, 1],[0, 1]
 
 LAYERS = [2, 20, 20, 20, 20, 20, 20, 20, 4]
 
-NADAM = 20000   #Number of ADAM iterations
-N_IN_ADAM = 1000  #Number of col points in ADAM stage
+NADAM = 40000   #Number of ADAM iterations
+N_IN_ADAM = 5000  #Number of col points in ADAM stage
 LR_NET, LR_END = 5e-3, 1e-5
 
 NBROYDEN = 40000   #Number of broyden iterations
-N_IN_BROYDEN = 2000   #Number of col points in Broyden stage
+N_IN_BROYDEN = 5000   #Number of col points in Broyden stage
 
 PLOT_STRIDE = 1       # post-processing: plot every x-station of the reference grid
 BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residual evaluation
 
-NDATA = 1000
+NDATA = 2000
 
-W_BC = 1000   #Weight penalty of boundary conditions
-WIND_UP = 3000   #Determines how quickly physics is added to loss funciton
+W_BC = 5   #Weight penalty of boundary conditions
+WIND_UP = 1000   #Determines how quickly physics is added to loss funciton
 
 HERE = Path(__file__).resolve().parent
 PLOT_DIR = HERE / "plots"
@@ -274,7 +274,7 @@ class BFGSBacktracking(optx.AbstractSSBFGS):
 
 
 def train_optimistix(xy, bc, nIter, state, print_every=500,
-                     save_every=5000, save_path="opt_NS.pkl"):
+                     save_every=5000, save_path="opt_OSW.pkl"):
     """SSBFGS stage, driven step by step so the Hessian approximation is built up over the
     whole run (calling optx.minimise in chunks resets it to the identity every chunk, and the
     line search then spends ~40 rejected steps finding the step scale again).
@@ -488,7 +488,7 @@ def post_process(out, X_star, X, Y, bc, cols=None):
 
     # ---- Relative L2 errors. rho and T are ~1 at low Ma, so normalise by their deviation from freestream
     for k, name in enumerate(NAMES):
-        base = q_ref[:, k] - (1.0 if name in ("rho", "T") else 0.0)
+        base = q_ref[:, k]
         err = np.linalg.norm(q_pred[:, k] - q_ref[:, k]) / np.linalg.norm(base)
         print(f"Rel L2 error {name:>3s}: {err:.3e}")
 
@@ -512,7 +512,14 @@ def post_process(out, X_star, X, Y, bc, cols=None):
         E = np.abs(P[..., k] - R[..., k])
         plot_field(X, Y, E, f"|error| {name}", f"{name}_error.png", lab, 0.0, np.nanquantile(E, 0.99))
 
-    plot_field(X, Y, P[..., 2] * P[..., 3], "PINN pressure", "p_PINN.png", r"$p/p_\infty$", cmap="RdBu_r")
+    # ---- Pressure: p/p_inf = (rho/rho_inf)(e/e_inf), same colour limits for PINN and reference
+    p_pred = P[..., 2] * P[..., 3]
+    p_ref = q_ref[:, 4].reshape(shape)
+    lo, hi = np.nanmin(p_ref), np.nanmax(p_ref)
+    plot_field(X, Y, p_pred, "PINN pressure", "p_PINN.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
+    plot_field(X, Y, p_ref, "Reference pressure", "p_ref.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
+    E = np.abs(p_pred - p_ref)
+    plot_field(X, Y, E, "|error| p", "p_error.png", r"$p/p_\infty$", 0.0, np.nanquantile(E, 0.99))
 
 
     # ---- PDE residuals, one plot per equation (log scale)
@@ -573,15 +580,15 @@ if __name__ == "__main__":
 
     # %%
     """ADAM"""
-    out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM, bc=BC)
+    #out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM, bc=BC)
 
     # %%
     """SSBROYDEN"""
     xy_f = generate_cols(N_IN_BROYDEN)
-    out = train_optimistix(xy_f, BC, nIter=NBROYDEN, state=out)
+    #out = train_optimistix(xy_f, BC, nIter=NBROYDEN, state=out)
 
     # %%
     """Post process"""
     
-    save_state("opt_OSW.pkl", out)
+    out = load_state( HERE / "opt_OSW.pkl")
     post_process(out, X_star, X, Y, BC, cols=None)      # pass cols=xy_f to also plot the collocation points
