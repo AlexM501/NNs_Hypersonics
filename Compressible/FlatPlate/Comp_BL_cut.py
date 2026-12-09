@@ -35,7 +35,7 @@ P0 = RHO0 / (MA**2 * GAMMA)     # 71.43
 TINF =  P0 / RHO0  
 
 
-X0 = 0.05  
+X0 = 0.1  
 X_LIM, Y_LIM = [X0, 1.5],[0, 0.4]
 
 AdiabaticWall = True
@@ -114,7 +114,7 @@ def prim(params, xy):
 
     s = jnp.sqrt(0.5 * (xy[0] + jnp.sqrt(xy[0]**2 + 1e-4)))     # smooth sqrt(max(x, 0))
      
-    x_con = jnp.array([x, Y / YSCALE, s, jnp.tanh(Y / (5.0 * s))])     # combine x and Y into one input vector
+    x_con = jnp.array([xy[0], Y / YSCALE, s, jnp.tanh(Y / (5.0 * s))])     # combine x and Y into one input vector
 
     o = mlp(params, x_con)
 

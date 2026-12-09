@@ -8,14 +8,13 @@ import numpy as np
 import optax
 import optimistix as optx
 import equinox as eqx
-from jax import grad, jit, vmap, random, value_and_grad
+from jax import jit, vmap, random, value_and_grad
 from typing import NamedTuple, Callable
 from functools import partial
 from tqdm import trange
 import matplotlib.pyplot as plt
 from pydoe import lhs
-from scipy.optimize import fsolve
-from scipy.integrate import solve_ivp, cumulative_trapezoid
+from scipy.optimize import brentq, minimize_scalar
 from pathlib import Path
 import os
 import pickle
@@ -23,50 +22,31 @@ from jax import tree_util
 
 jax.config.update("jax_enable_x64", True)   
 
+# ----OSW solver with no artificial viscosity in solution---------
+
 # ---------------------------------------------------------------- physics
-GAMMA, PR, R, MA, MUREF, S, TREF = 1.4, 0.72, 287, 0.01, 1.716e-5, 110.4, 273.15
+GAMMA, MA, THETA = 1.4,  3, 10 * np.pi / 180
 
-T0 = 300 #K
 RHO0 = 1  #kgm^-3
-P0 = RHO0 * R * T0 
+e_INF = 1.0 / (GAMMA*(GAMMA - 1)*MA**2)
 
-A = float(np.sqrt(GAMMA*R*T0))
-
-U0 = MA*A
-
-X_LIM, Y_LIM = [-0.5, 1],[0, 0.04]  
-
-L = X_LIM[1]   #Plate length
-
-AdiabaticWall = True
-T_WALL = 300 #K only used if AdiabaticWall is false
-
-
-MU0 = MUREF* ((T0/TREF)**(1.5)) *((TREF+S)/(T0+S))
-
-RE = RHO0*U0*L/(MU0)
-SQRE = float(np.sqrt(RE))
-
-
+X_LIM, Y_LIM = [0, 1],[0, 1]  
 
 # ---------------------------------------------------------------- SETUP
 
-LAYERS = [4, 50, 50, 50, 50, 4]
+LAYERS = [2, 20, 20, 20, 20, 20, 20, 20, 4]
 
-YSCALE = 10.0
-NADAM = 30000   #Number of ADAM iterations
-N_IN_ADAM = 4000  #Number of col points in ADAM stage
+NADAM = 20000   #Number of ADAM iterations
+N_IN_ADAM = 1000  #Number of col points in ADAM stage
 LR_NET, LR_END = 5e-3, 1e-5
 
-NBROYDEN = 80000   #Number of broyden iterations
-N_IN_BROYDEN = 14000    #Number of col points in Broyden stage
-X0 = 0.005
+NBROYDEN = 40000   #Number of broyden iterations
+N_IN_BROYDEN = 2000   #Number of col points in Broyden stage
 
 PLOT_STRIDE = 1       # post-processing: plot every x-station of the reference grid
 BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residual evaluation
 
-NDATA = 1500
-N_CHUNKS = 15
+NDATA = 1000
 
 W_BC = 1000   #Weight penalty of boundary conditions
 WIND_UP = 3000   #Determines how quickly physics is added to loss funciton
@@ -105,64 +85,39 @@ def mlp(params, xy):
 def prim(params, xy):
 
     """
-        Predict the physical solution (u, v, rho, T) at one point (x, y).
-    
-        Internally the network sees the stretched coordinate Y = sqrt(Re) y and
-        outputs (u / uinf, v * SQRT(RE) / uinf, ln(rho/rho0) / Ma^2, ln(T/T0) / Ma^2 ) which are all
-        O(1) in the boundary layer.
+        Predict the non-dimensional solution (u, v, rho, e) at one point (x, y).
 
-        rho = exp(Ma^2 o2), T = exp(Ma^2 o3)  (low-Mach parametrisation, as in pinn_cavity_re100.py)
-        so p = rho T / (gamma Ma^2) ~ PINF + (o2 + o3) / gamma, and grad p = O(1) for O(1) outputs:
-        the 1/(gamma Ma^2) in the equation of state no longer amplifies network errors.
+        rho/rhoinf = exp(o2), e/einf = exp(o3),  network predicts ln(rho), ln(e)
     """
 
-    Y = jnp.sqrt(RE) * xy[1]
-
-    s = jnp.sqrt(0.5 * (xy[0] + jnp.sqrt(xy[0]**2 + 1e-4)))     # smooth sqrt(max(x, 0))
-     
-    x_con = jnp.array([xy[0], Y / YSCALE, s, jnp.tanh(Y / (5.0 * s))])     # combine x and Y into one input vector
+    x_con = jnp.array([xy[0], xy[1]])     # combine x and Y into one input vector
 
     o = mlp(params, x_con)
 
-    return jnp.array([o[0], o[1] / SQRE , jnp.exp(MA**2 * o[2]), jnp.exp(MA**2 * o[3])])
+    return jnp.array([o[0], o[1], jnp.exp(o[2]), jnp.exp(o[3])])
 
 # ---------------------------------------------------------------- PDE
 def fluxes(params, xy):
-    """Convective + viscous fluxes at one point. Shape (2, 4) = [Fx, Fy]."""
-    u, v, rho, T = prim(params, xy)  #non-dimensional
-    mu = viscosity2(T)
+    """Convective fluxes at one point. Shape (2, 4) = [Fx, Fy]."""
+    u, v, rho, e_hat = prim(params, xy)                  # prim returns [u, v, rho, e'/einf']
 
-    g = jax.jacfwd(prim, argnums=1)(params, xy)      # g[i, j] = d q_i / d x_j
-    ux, uy = g[0, 0], g[0, 1]
-    vx, vy = g[1, 0], g[1, 1]
-    Tx, Ty = g[3, 0], g[3, 1]
+    q = jnp.sqrt(u**2 + v**2)
 
-    
-    div = ux + vy
-    txx = mu / RE * (2.0 * ux - 2.0 / 3.0 * div)          # Stokes hypothesis
-    tyy = mu / RE * (2.0 * vy - 2.0 / 3.0 * div)
-    txy = mu / RE * (uy + vx)
+    e = e_INF * e_hat
 
+    E = e + (q*q) /2
+    p = rho*e*(GAMMA-1)
 
-
-    # Pressure scaled by p0 = rho0 R T0 (p_inf = 1). Momentum scaled by rho0 U0^2 / L, so the
-    # pressure gradient carries 1/(gamma Ma^2); with rho, T = exp(Ma^2 o) this term is O(1).
-    # Energy scaled by p0 U0 / L (= old energy eqn x gamma Ma^2): enthalpy convection and
-    # conduction are O(1), kinetic energy and viscous work are O(Ma^2).
-    c = GAMMA * MA**2
-    kappa = GAMMA * mu / ((GAMMA - 1.0) * RE * PR)
-    p = rho * T
-    h = GAMMA / (GAMMA - 1.0) * p                     # enthalpy per unit volume, units of p0
-    ke = 0.5 * rho * (u**2 + v**2)                    # kinetic energy, units of rho0 U0^2
+    H = E + p / rho
 
     Fx = jnp.array([rho * u,
-                    rho * u * u + p / c - txx,
-                    rho * u * v - txy,
-                    h * u + c * (ke * u - u * txx - v * txy) - kappa * Tx])
+                    rho * u * u + p,
+                    rho * u * v,
+                    rho*H*u ])
     Fy = jnp.array([rho * v,
-                    rho * u * v - txy,
-                    rho * v * v + p / c - tyy,
-                    h * v + c * (ke * v - u * txy - v * tyy) - kappa * Ty])
+                    rho * u * v,
+                    rho * v * v + p,
+                    rho*H*v])
     return jnp.stack([Fx, Fy])
 
 @jit
@@ -179,47 +134,28 @@ def loss_ff(params, xy):
 
 @jit
 def loss_df(params, bc):
-    """Boundary-condition loss. bc = (inflow, sym, wall, top, outflow) from boundary_points()."""
+    """Boundary-condition loss. bc = (inflow, wall, top, outflow) from boundary_points()."""
 
-    IN_, SYM, WALL, TOP, OUTFLOW = bc
+    IN_, WALL, TOP, OUTFLOW = bc
 
     f = jax.vmap(prim, in_axes=(None, 0))
-    g = vmap(jax.jacfwd(prim,argnums=1), in_axes=(None, 0))
 
-    q_in, q_sym, q_wall, q_top, q_out = (f(params, p) for p in (IN_, SYM, WALL, TOP, OUTFLOW))
-
-    g_sym, g_top, g_wall = g(params, SYM), g(params, TOP), g(params, WALL)    # du/dy
-
-
-    # rho and T deviate from 1 by O(Ma^2), so their conditions are written in units of Ma^2
-    # (i.e. on the O(1) network outputs). y-derivatives are taken w.r.t. Y = sqrt(Re) y, so
-    # they are O(1) inside the boundary layer instead of O(sqrt(Re)).
-    M2 = MA**2
-    dY = lambda gg, i: gg[:, i, 1] / SQRE
+    q_in, q_wall, q_top = (f(params, p) for p in (IN_, WALL, TOP))
 
     loss_bc = (
-      jnp.mean((q_in[:, 0] - 1.0) ** 2                  # u = 1
-               + q_in[:, 1] ** 2                        # v = 0
-               + ((q_in[:, 2] - 1.0) / M2) ** 2         # rho = 1
-               + ((q_in[:, 3] - 1.0) / M2) ** 2)        # T = 1
+    jnp.mean((q_in[:, 0] - np.cos(THETA)) ** 2          # u = cos(θ)
+               + (q_in[:, 1] + np.sin(THETA)) ** 2      # v = -sin(θ)
+               + (q_in[:, 2] - 1.0) ** 2                # rho = rho_inf
+               + (q_in[:, 3] - 1.0) ** 2   )            # e = e_inf
 
-    + jnp.mean(q_sym[:, 1] ** 2                         # v = 0
-               + dY(g_sym, 0) ** 2                      # du/dy = 0
-               + (dY(g_sym, 2) / M2) ** 2               # drho/dy = 0
-               + (dY(g_sym, 3) / M2) ** 2)              # dT/dy = 0
+    + jnp.mean((q_top[:, 0] - np.cos(THETA)) ** 2            # u = cos(θ)
+                   + (q_top[:, 1] + np.sin(THETA)) ** 2      # v = -sin(θ)
+                   + (q_top[:, 2] - 1.0) ** 2                # rho = rho_inf
+                   + (q_top[:, 3] - 1.0) ** 2   )            # e = e_inf
 
-    + jnp.mean(((q_top[:, 2] * q_top[:, 3] - 1.0) / M2) ** 2   # p = p_inf
-               + dY(g_top, 0) ** 2                      # du/dy = 0
-               + dY(g_top, 1) ** 2                      # dv/dy = 0
-               + (dY(g_top, 3) / M2) ** 2)              # dT/dy = 0
-
-    + jnp.mean(((q_out[:, 2] * q_out[:, 3] - 1.0) / M2) ** 2)  # p = p_inf
+    + jnp.mean(  (q_wall[:, 1]) ** 2)                        # v = 0
+        
     )
-
-    if AdiabaticWall:
-        loss_bc += jnp.mean(q_wall[:, 0]**2 + q_wall[:, 1]**2 + (dY(g_wall, 3) / M2)**2)
-    else:
-        loss_bc += jnp.mean(q_wall[:, 0]**2 + q_wall[:, 1]**2 + ((q_wall[:, 3] - T_WALL / T0) / M2)**2)
 
     return loss_bc
 
@@ -233,41 +169,24 @@ def boundary_points(ndata, X_LIM, Y_LIM):
     # Create evenly spaced points around boundary
     n_inlet = round(ndata*0.5*( (y1 - y0) / (x1 - x0 + y1 - y0)))
     n_top = round(ndata*0.5*( (x1 - x0) / (x1 - x0 + y1 - y0)))
-    n_wall = round(n_top*x1 / (x1 - x0))
-    n_sym = round(n_top* (0-x0 )/ (x1 - x0))
 
     in_Y = jnp.linspace(y0, y1, n_inlet, endpoint=True)
     in_X = jnp.ones_like(in_Y)*x0
-
     inflow = jnp.stack([in_X, in_Y], axis=1)
 
     top_X = jnp.linspace(x0, x1, n_top, endpoint=True)
     top_Y = jnp.ones_like(top_X)*y1
-
     top = jnp.stack([top_X, top_Y], axis=1)
 
-    out_Y = jnp.linspace(y0, y1, n_inlet, endpoint=True)
+    out_Y = in_Y
     out_X = jnp.ones_like(in_Y)*x1
-    
     outflow = jnp.stack([out_X, out_Y], axis=1)
 
-    wall_X = jnp.linspace(0, x1, n_wall, endpoint=True)
-    wall_Y = jnp.ones_like(wall_X)*0
-
+    wall_X = top_X
+    wall_Y = jnp.ones_like(wall_X)*y0
     wall = jnp.stack([wall_X, wall_Y], axis=1)
 
-    sym_X = jnp.linspace(x0, 0, n_sym, endpoint=False)
-    sym_Y = jnp.ones_like(sym_X)*0
-
-    sym = jnp.stack([sym_X, sym_Y], axis=1)
-
-    return inflow, sym, wall, top, outflow
-
-def viscosity2(T_p):
-
-    mu = T_p**(3/2)*(T0 + S) / (T_p*T0 + S)
-
-    return mu
+    return inflow, wall, top, outflow
 
 def generate_cols(ncols):
         
@@ -275,7 +194,7 @@ def generate_cols(ncols):
     
     X_f_train = np.zeros((ncols,2), dtype='float64')
     
-    p = 2 # clustered toward the wall
+    p = 1 # unclustered
     
     X_f_train[:,0] = (s[:, 0])*(X_LIM[1]-X_LIM[0]) + X_LIM[0]
     X_f_train[:,1] = (s[:, 1]**p)*(Y_LIM[1]-Y_LIM[0]) + Y_LIM[0]
@@ -354,7 +273,8 @@ class BFGSBacktracking(optx.AbstractSSBFGS):
         self.verbose = optx.BFGS(rtol=rtol, atol=atol, verbose=verbose).verbose
 
 
-def train_optimistix(xy, bc, nIter, state, print_every=500):
+def train_optimistix(xy, bc, nIter, state, print_every=500,
+                     save_every=5000, save_path="opt_NS.pkl"):
     """SSBFGS stage, driven step by step so the Hessian approximation is built up over the
     whole run (calling optx.minimise in chunks resets it to the identity every chunk, and the
     line search then spends ~40 rejected steps finding the step scale again).
@@ -385,26 +305,37 @@ def train_optimistix(xy, bc, nIter, state, print_every=500):
         done, result = solver.terminate(total_loss, params, args, options, s, tags)
         return params, s, aux, done
 
+
     list_d, list_f = [], []
+
+    def snapshot():
+        """Current state: best params so far (BestSoFarMinimiser) and the full loss history."""
+        return TrainOutput(
+            s.best_y, opt_state, epoch + len(list_d),
+            np.concatenate([np.asarray(loss_d, dtype=float), np.asarray(jnp.stack(list_d))]),
+            np.concatenate([np.asarray(loss_f, dtype=float), np.asarray(jnp.stack(list_f))]))
+
+    last_saved = 0
     for it in range(nIter):
         params, s, (ld, lp), done = step(params, s, args)
         list_d.append(ld)
         list_f.append(lp)
 
+        # Checkpoint every save_every accepted steps (rejected line-search trials don't count)
+        n_acc = int(s.state.num_accepted_steps)
+        if n_acc >= last_saved + save_every:
+            last_saved = n_acc - n_acc % save_every
+            save_state(save_path, snapshot())
+
         if it % print_every == 0 or it == nIter - 1:
-            n_acc = int(s.state.num_accepted_steps)
             print(f"  ssbfgs step {it:6d}  accepted {n_acc:6d}  "
                   f"loss p {float(lp):.5e}  loss d {float(ld):.5e}")
+
         if done:
             print(f"  converged after {it + 1} steps")
             break
 
-    params = s.best_y                                   # lowest loss seen (BestSoFarMinimiser)
-    epoch += len(list_d)
-    loss_d = np.concatenate([np.asarray(loss_d, dtype=float), np.asarray(jnp.stack(list_d))])
-    loss_f = np.concatenate([np.asarray(loss_f, dtype=float), np.asarray(jnp.stack(list_f))])
-
-    return TrainOutput(params, opt_state, epoch, loss_d, loss_f)
+    return snapshot()
 
 # ---------------------------------------------------------
 # Training function
@@ -454,44 +385,6 @@ def train_adam(lr_net, end_value, nIter, bc):
 
     return TrainOutput(params, opt_state, epoch, loss_d, loss_f)
 
-def skin_cf(params, x_wall):
-    xy = jnp.stack([x_wall, jnp.zeros_like(x_wall)], axis=1)
-    q = predict_y(params, xy)                                       # u, v, rho, T
-    g = vmap(jax.jacfwd(prim, argnums=1), in_axes=(None, 0))(params, xy)
-    mu_w = viscosity2(q[:, 3])
-    return 2.0 * mu_w * g[:, 0, 1] / RE                             # Cf
-
-#=====================================================
-#       Blaisus Compressible Solver
-#=====================================================
-def compressible_blasius(Ma=MA, Pr=PR, gamma=GAMMA, T_inf=T0, S=S,
-                         adiabatic=AdiabaticWall, Tw_ratio = (T_WALL / T0), eta_max=10.0, n=2001):
-    """Howarth–Dorodnitsyn similarity solution, eta = sqrt(U/(2 nu_e x)) ∫ rho/rho_e dy.
-    State: [f, f', tau=C f'', g, s=(C/Pr) g' + (1-1/Pr) K C f' f'']  (exact, no dC/deta dropped)."""
-    th = S / T_inf
-    a  = 0.5 * (gamma - 1.0) * Ma**2
-    K  = 2.0 * a / (1.0 + a)                                   # ue^2 / h0e
-    T_of = lambda g, fp: g * (1.0 + a) - a * fp**2
-    C_of = lambda T: np.sqrt(T) * (1.0 + th) / (T + th)       # Sutherland
-
-    def rhs(eta, y):
-        f, fp, tau, g, s = y
-        C = C_of(T_of(g, fp)); fpp = tau / C
-        gp = Pr / C * (s - (1.0 - 1.0 / Pr) * K * C * fp * fpp)
-        return [fp, fpp, -f * fpp, gp, -f * gp]
-
-    eta = np.linspace(0.0, eta_max, n)
-    def shoot(z):
-        tau0, w = z
-        y0 = [0, 0, tau0, w, 0.0] if adiabatic else [0, 0, tau0, Tw_ratio / (1 + a), w]
-        return solve_ivp(rhs, (0, eta_max), y0, t_eval=eta, rtol=1e-10, atol=1e-12)
-    z, _, ier, msg = fsolve(lambda z: [shoot(z).y[1, -1] - 1, shoot(z).y[3, -1] - 1],
-                            [0.4696, 1.0 if adiabatic else 0.0], xtol=1e-12, full_output=True)
-    assert ier == 1, msg
-    f, fp, tau, g, s = shoot(z).y
-    T = T_of(g, fp)
-    I = np.concatenate([[0], np.cumsum(0.5 * (T[1:] + T[:-1]) * np.diff(eta))])  # ∫T dη
-    return dict(eta=eta, f=f, fp=fp, T=T, I=I, Cf_sqrtRex=np.sqrt(2) * tau[0], Tw=T[0])
 
 # ---------------------------------------------------------
 # Post-processing
@@ -525,53 +418,63 @@ def plot_field(X, Y, Z, title, fname, label, vmin=None, vmax=None, cmap="inferno
     plt.ylabel("y")
     save_fig(fname)
 
-def reference_fields(ref, xy):
-    """Similarity solution mapped onto physical points xy (N, 2).
-    Returns (N, 4) = [u, v, rho, T], NaN upstream of X0 where similarity does not apply."""
-    eta_r, I_r = ref["eta"], ref["I"]
-    x, y = np.asarray(xy[:, 0]), np.asarray(xy[:, 1])
-    q = np.full((len(x), 4), np.nan)
-    m = x >= X0
-    x, y = x[m], y[m]
+def solveOSW(theta, ma):
+    """Return (weak, strong) shock ratios, each as (ur, pr, rhor, Tr).
+    Both are NaN if theta exceeds the maximum deflection (detached shock)."""
 
-    I_t = y / np.sqrt(2 * x / RE)                        # target value of I(eta) = int T deta
-    eta = np.interp(I_t, I_r, eta_r)
-    far = I_t > I_r[-1]                                  # beyond eta_max: T = 1, so I grows with slope 1
-    eta[far] = eta_r[-1] + (I_t[far] - I_r[-1])
+    def theta_of_beta(beta):
+        # theta-beta-M relation
+        return np.arctan(2*(1/np.tan(beta)) * ((np.sin(beta)**2)*(ma**2) - 1) / ((ma**2)*(GAMMA+np.cos(2*beta)) + 2))
 
-    u = np.interp(eta, eta_r, ref["fp"]); u[far] = 1.0
-    T = np.interp(eta, eta_r, ref["T"]);  T[far] = 1.0
-    f = np.interp(eta, eta_r, ref["f"]);  f[far] = ref["f"][-1] + (eta[far] - eta_r[-1])
-    v = (u * I_t - T * f) / np.sqrt(2 * RE * x)
+    mu = np.arcsin(1/ma)  # Mach angle: theta = 0 (weak limit)
 
-    q[m] = np.stack([u, v, 1.0 / T, T], axis=1)
-    return q
+    # Maximum deflection angle splits the weak and strong branches
+    res = minimize_scalar(lambda b: -theta_of_beta(b), bounds=(mu, np.pi/2), method="bounded")
+    beta_max, theta_max = res.x, -res.fun
 
-def plot_similarity_profiles(params, ref, stations=np.linspace(0.1, 1.0, 6), eta_max=8.0, n=400):
-    """u and T profiles against the Howarth-Dorodnitsyn variable.
-    Each station gets its own fine y-line (the plotting grid is too coarse inside the BL), and eta is
-    computed from the PINN's own density, eta = sqrt(RE/(2x)) * int rho dy, so a converged PINN
-    collapses onto the similarity curve."""
-    I_max = np.interp(eta_max, ref["eta"], ref["I"])
-    fig, (ax_u, ax_T) = plt.subplots(1, 2, figsize=(10, 5), sharey=True)
-    ax_u.plot(ref["fp"], ref["eta"], "k-", lw=2, label="Similarity")
-    ax_T.plot(ref["T"],  ref["eta"], "k-", lw=2, label="Similarity")
+    if theta >= theta_max:
+        nan4 = (np.nan,) * 4
+        return nan4, nan4, np.nan, np.nan
 
-    for xs in stations:
-        y = np.linspace(0.0, 1.2 * I_max * np.sqrt(2 * xs / RE), n)
-        xy = jnp.stack([jnp.full(n, xs), jnp.asarray(y)], axis=1)
-        q = np.asarray(predict_y(params, xy))
-        eta = np.sqrt(RE / (2 * xs)) * cumulative_trapezoid(q[:, 2], y, initial=0.0)
-        ax_u.plot(q[:, 0], eta, "--", label=f"PINN x={xs:.2f}")
-        ax_T.plot(q[:, 3], eta, "--", label=f"PINN x={xs:.2f}")
+    def fun(beta):
+        return theta_of_beta(beta) - theta
 
-    ax_u.set_xlabel(LABELS[0])
-    ax_T.set_xlabel(LABELS[3])
-    ax_u.set_ylabel(r"$\eta = \sqrt{Re/(2x)}\int_0^y \rho\,dy$")
-    ax_u.set_ylim(0, eta_max)
-    ax_u.legend(fontsize=7)
-    fig.suptitle(f"Similarity profiles, Ma = {MA}")
-    save_fig("Similarity_profiles.png")
+    # Weak root lies in [mu, beta_max]; strong root in [beta_max, 90 deg]
+    beta_weak = brentq(fun, mu, beta_max)
+    beta_strong = brentq(fun, beta_max, np.pi/2)
+
+    return shock_ratios(beta_weak, theta, ma), shock_ratios(beta_strong, theta, ma), beta_weak, beta_strong
+
+def shock_ratios(beta, theta, ma):
+
+    MNs = (ma**2)*np.sin(beta)**2
+
+    pr = 1 + (2*GAMMA)*( MNs - 1)/(GAMMA+1)
+
+    rhor = (GAMMA+1)*MNs/((GAMMA-1)*MNs + 2)
+
+    Tr = pr/rhor
+
+    M2 = np.sqrt(  ((GAMMA-1)*MNs  + 2 )/( 2*GAMMA*MNs - (GAMMA-1)  ) )  *(1 / np.sin(beta-theta))
+
+    u = M2*np.sqrt(Tr) / ma
+
+    return u, pr, rhor, Tr
+
+def reference_fields(theta, ma, X_star):
+    X_star = np.asarray(X_star)
+
+    (ur, pr, rhor, Tr), _, beta, _ = solveOSW(theta, ma)
+    mask = np.arctan2(X_star[:, 1], X_star[:, 0]) < beta - theta   # below the shock
+
+    n = len(X_star)
+    u, v = np.full(n, np.cos(theta)), np.full(n, -np.sin(theta))
+
+    rho, T, p = np.ones(n), np.ones(n), np.ones(n)
+    u[mask], v[mask], rho[mask], T[mask], p[mask] = ur, 0.0, rhor, Tr, pr
+
+    return np.stack([u, v, rho, T, p], axis=1) 
+
 
 def post_process(out, X_star, X, Y, bc, cols=None):
 
@@ -579,15 +482,14 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     X, Y = np.asarray(X), np.asarray(Y)
     shape = X.shape
 
-    ref = compressible_blasius()
-    q_pred = batched(predict_y, params, X_star)          # (N, 4): u, v, rho, T
-    q_ref = reference_fields(ref, X_star)                # (N, 4), NaN for x < X0
-    m = ~np.isnan(q_ref[:, 0])
+    q_pred = batched(predict_y, params, X_star)          # (N, 4)
+
+    q_ref = reference_fields(THETA, MA, X_star)                # (N, 5) 
 
     # ---- Relative L2 errors. rho and T are ~1 at low Ma, so normalise by their deviation from freestream
     for k, name in enumerate(NAMES):
-        base = q_ref[m, k] - (1.0 if name in ("rho", "T") else 0.0)
-        err = np.linalg.norm(q_pred[m, k] - q_ref[m, k]) / np.linalg.norm(base)
+        base = q_ref[:, k] - (1.0 if name in ("rho", "T") else 0.0)
+        err = np.linalg.norm(q_pred[:, k] - q_ref[:, k]) / np.linalg.norm(base)
         print(f"Rel L2 error {name:>3s}: {err:.3e}")
 
     # ---- Loss history
@@ -602,34 +504,22 @@ def post_process(out, X_star, X, Y, bc, cols=None):
 
     # ---- PINN, reference and error fields (same colour limits for PINN and reference)
     P = q_pred.reshape(*shape, 4)
-    R = q_ref.reshape(*shape, 4)
+    R = q_ref[:, :4].reshape(*shape, 4)                  # drop the pressure column
     for k, (name, lab) in enumerate(zip(NAMES, LABELS)):
         lo, hi = np.nanmin(R[..., k]), np.nanmax(R[..., k])
         plot_field(X, Y, P[..., k], f"PINN {name}", f"{name}_PINN.png", lab, lo, hi)
-        plot_field(X, Y, R[..., k], f"Similarity {name}", f"{name}_ref.png", lab, lo, hi)
+        plot_field(X, Y, R[..., k], f"Reference {name}", f"{name}_ref.png", lab, lo, hi)
         E = np.abs(P[..., k] - R[..., k])
         plot_field(X, Y, E, f"|error| {name}", f"{name}_error.png", lab, 0.0, np.nanquantile(E, 0.99))
 
     plot_field(X, Y, P[..., 2] * P[..., 3], "PINN pressure", "p_PINN.png", r"$p/p_\infty$", cmap="RdBu_r")
 
-    # ---- Similarity profiles and skin friction
-    plot_similarity_profiles(params, ref)
-
-    x_w = jnp.linspace(X0, X_LIM[1], 500)
-    plt.figure()
-    plt.plot(x_w, skin_cf(params, x_w) * jnp.sqrt(RE * x_w), label="PINN")
-    plt.axhline(ref["Cf_sqrtRex"], color="k", ls="--", label="Similarity")
-    plt.title("Skin friction")
-    plt.xlabel("x")
-    plt.ylabel(r"$C_f\sqrt{Re_x}$")
-    plt.legend()
-    save_fig("Cf.png")
 
     # ---- PDE residuals, one plot per equation (log scale)
     res = batched(residual_batch, params, X_star).reshape(*shape, 4)
     for k, eqn in enumerate(EQNS):
-        plot_field(X, Y, np.log10(np.abs(res[..., k]) + 1e-16), f"Residual: {eqn}",
-                   f"Residual_{eqn}.png", r"$\log_{10}|r|$")
+        plot_field(X, Y, np.log10(np.asarray(res[..., k]) ** 2 + 1e-32), f"Squared residual: {eqn}",
+                   f"Res_{eqn}.png", r"$\log_{10} r^2$")
 
     # ---- Training points (optional)
     if cols is not None:
@@ -670,7 +560,7 @@ if __name__ == "__main__":
     BC = boundary_points(NDATA, X_LIM, Y_LIM)      # (inflow, sym, wall, top, outflow)
 
     x = jnp.linspace(X_LIM[0],X_LIM[1], 1000)
-    y = jnp.linspace(Y_LIM[0],Y_LIM[1], 100)
+    y = jnp.linspace(Y_LIM[0],Y_LIM[1], 1000)
     
         
     # Create meshgrid for full domain
@@ -693,5 +583,5 @@ if __name__ == "__main__":
     # %%
     """Post process"""
     
-    save_state("opt_NS.pkl", out)
+    save_state("opt_OSW.pkl", out)
     post_process(out, X_star, X, Y, BC, cols=None)      # pass cols=xy_f to also plot the collocation points
