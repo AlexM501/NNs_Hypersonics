@@ -24,7 +24,7 @@ from jax import tree_util
 jax.config.update("jax_enable_x64", True)   
 
 # ---------------------------------------------------------------- physics
-GAMMA, PR, R, MA, RE, S, TREF = 1.4, 0.72, 287, 0.1, 10000, 110.4, 273.15
+GAMMA, PR, R, MA, RE, S, TREF = 1.4, 0.72, 287, 0.4, 10000, 110.4, 273.15
 
 T0 = 300 #K
 RHO0 = 1  #kgm^-3
@@ -45,15 +45,15 @@ SQRE = float(np.sqrt(RE))
 
 # ---------------------------------------------------------------- SETUP
 
-LAYERS = [2, 50, 50, 50, 50, 50, 4]
+LAYERS = [2, 20, 20, 20, 20, 20, 20, 20, 5]
 
 YSCALE = 10.0
-NADAM = 40000   #Number of ADAM iterations
-N_IN_ADAM = 4000  #Number of col points in ADAM stage
-LR_NET, LR_END = 5e-3, 1e-5
+NADAM = 20000   #Number of ADAM iterations
+N_IN_ADAM = 5000 #Number of col points in ADAM stage
+LR_NET, LR_END = 1e-3, 1e-6
 
-NBROYDEN = 100000   #Number of broyden iterations
-N_IN_BROYDEN = 20000    #Number of col points in Broyden stage
+NBROYDEN = 40000   #Number of broyden iterations
+N_IN_BROYDEN = 10000    #Number of col points in Broyden stage
 X0 = 0.005
 
 PLOT_STRIDE = 1       # post-processing: plot every x-station of the reference grid
@@ -61,8 +61,13 @@ BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residu
 
 NDATA = 2000
 
-W_BC = 1000   #Weight penalty of boundary conditions
-WIND_UP = 3000   #Determines how quickly physics is added to loss funciton
+W_BC = 5   #Weight penalty of boundary conditions
+W_VISC = 1   #Weight penalty of artificial viscosity
+
+WIND_UP = 1000   #Determines how quickly physics is added to loss funciton
+REDUCE_V = [10000,15000]    #Start reducing nu after this step between these steps
+K = 1               #Exponent of nu decay
+nu0 = 7.5e-4  #Inital artificial viscosity
 
 HERE = Path(__file__).resolve().parent
 PLOT_DIR = HERE / "plots"
@@ -99,31 +104,21 @@ def prim(params, xy):
 
     """
         Predict the non-dimensional solution (u, v, rho, T) at one point (x, y).
-        Scales: u, v by U0, rho by RHO0, T by U0^2 / R (so p = rho T and T_inf = TINF = 1/(gamma Ma^2)).
-
-        Internally the network sees the stretched coordinate Y = sqrt(Re) y and
-        outputs (u / uinf, v * SQRT(RE) / uinf, ln(rho/rho0) / Ma^2, ln(T/T_inf) / Ma^2 ) which are all
-        O(1) in the boundary layer.
-
-        rho = exp(Ma^2 o2), T = TINF exp(Ma^2 o3)  (low-Mach parametrisation)
-        so p = rho T ~ TINF (1 + Ma^2 (o2 + o3)) = p_inf + (o2 + o3) / gamma, and grad p = O(1) for
-        O(1) outputs: the 1/(gamma Ma^2) in the equation of state no longer amplifies network errors.
+        Scales: u, v by U0, rho by RHO0, T  T'by R/U0^2.
     """
 
     Y = jnp.sqrt(RE) * xy[1]
-
-    s = jnp.sqrt(0.5 * (xy[0] + jnp.sqrt(xy[0]**2 + 1e-4)))     # smooth sqrt(max(x, 0))
      
     x_con = jnp.array([xy[0], Y / YSCALE])     # combine x and Y into one input vector
 
     o = mlp(params, x_con)
 
-    return jnp.array([o[0], o[1] / SQRE , jnp.exp(MA**2 * o[2]), TINF * jnp.exp(MA**2 * o[3])])
+    return jnp.array([o[0], o[1], jnp.exp(o[2]), TINF * jnp.exp(o[3])])
 
 # ---------------------------------------------------------------- PDE
 def fluxes(params, xy):
     """Convective + viscous fluxes at one point. Shape (2, 4) = [Fx, Fy]."""
-    u, v, rho, T = prim(params, xy)                  # prim returns [u, v, rho, T]
+    u, v, rho, T, nu = prim(params, xy)                  # prim returns [u, v, rho, T]
     g = jax.jacfwd(prim, argnums=1)(params, xy)      # g[i, j] = d q_i / d x_j
     ux, uy = g[0, 0], g[0, 1]
     vx, vy = g[1, 0], g[1, 1]
@@ -137,8 +132,10 @@ def fluxes(params, xy):
     tyy = mu * (2.0 * vy - 2.0 / 3.0 * div)
     txy = mu * (uy + vx)
 
+    q = jnp.sqrt(u**2 + v**2)
+
     p = rho * T
-    rhoE = p / (GAMMA - 1.0) + 0.5 * rho * (u**2 + v**2)
+    rhoE = p / (GAMMA - 1.0) + 0.5 * rho * q**2
 
     Fx = jnp.array([rho * u,
                     rho * u * u + p - txx,
@@ -148,19 +145,46 @@ def fluxes(params, xy):
                     rho * u * v - txy,
                     rho * v * v + p - tyy,
                     (rhoE + p) * v - u * txy - v * tyy - kappa * Ty])
-    return jnp.stack([Fx, Fy])
+
+    visc = nu*((jnp.sqrt(GAMMA*p / rho)) + q)
+    
+    return jnp.stack([Fx, Fy]), visc
+
+@jit
+def conserved(params, xy):
+
+    u, v, rho, T, *_ = prim(params, xy)   
+    p = rho * T
+    rhoE = p / (GAMMA - 1.0) + 0.5 * rho * (u**2 + v**2)
+    return jnp.array([rho, rho*u, rho*v, rhoE])
+
+@jit
+def laplacian_W(params, xy):
+    H = jax.hessian(conserved, argnums=1)(params, xy)   # H[k, i, j] = d²W_k / dx_i dx_j
+    return H[:, 0, 0] + H[:, 1, 1]                       # (4,)  = d²W/dx² + d²W/dy²
 
 @jit
 def residual(params, xy):
     """div(F) at one point via autodiff of the flux. Shape (4,)."""
-    J = jax.jacfwd(fluxes, argnums=1)(params, xy)   # J[d, k, j] = dF_{d,k}/dx_j
-    return J[0, :, 0] + J[1, :, 1]
+    J, visc = jax.jacfwd(fluxes, argnums=1, has_aux=True)(params, xy)   # J[d, k, j] = dF_{d,k}/dx_j
+    G = visc * laplacian_W(params, xy) 
+
+    div_F = J[0, :, 0] + J[1, :, 1]
+
+    return div_F - G
 
 @jit
 def loss_ff(params, xy):
 
     res = vmap(residual, in_axes=(None, 0))(params, xy)
     return jnp.mean(res ** 2)
+
+@jit 
+def loss_visc(params, xy, nu_tilda):
+
+    visc = vmap(prim, in_axes=(None, 0))(params, xy)[:, 4]
+
+    return jnp.mean(jnp.abs(visc - nu_tilda))
 
 @jit
 def loss_df(params, bc):
@@ -175,9 +199,6 @@ def loss_df(params, bc):
 
     g_sym, g_top, g_wall = g(params, SYM), g(params, TOP), g(params, WALL)    # g[:, i, j] = d q_i / d x_j
 
-    # y-derivative of field i w.r.t. the stretched Y = sqrt(Re) y: O(1) in the boundary layer.
-    # T derivatives are also divided by TINF so they are derivatives of T/T_inf (O(1), not O(1/Ma^2)).
-    dY = lambda gg, i: gg[:, i, 1] / SQRE
 
     loss_bc = (
       jnp.mean((q_in[:, 0] - 1.0) ** 2                  # u = 1
@@ -186,14 +207,14 @@ def loss_df(params, bc):
                + ((q_in[:, 3] / TINF - 1.0)) ** 2) # T = T_inf
 
     + jnp.mean(q_sym[:, 1] ** 2                         # v = 0
-               + dY(g_sym, 0) ** 2                      # du/dy = 0
-               + dY(g_sym, 2) ** 2                      # drho/dy = 0
-               + (dY(g_sym, 3) / TINF) ** 2)            # dT/dy = 0
+               + (g_sym, 0) ** 2                      # du/dy = 0
+               + (g_sym, 2) ** 2                      # drho/dy = 0
+               + ((g_sym, 3) / TINF) ** 2)            # dT/dy = 0
 
     + jnp.mean(((q_top[:, 2] * q_top[:, 3] / TINF - 1.0)) ** 2   # p = p_inf (= TINF)
-               + dY(g_top, 0) ** 2                      # du/dy = 0
-               + dY(g_top, 1) ** 2                      # dv/dy = 0
-               + (dY(g_top, 3) / TINF) ** 2)            # dT/dy = 0
+               + (g_top, 0) ** 2                      # du/dy = 0
+               + (g_top, 1) ** 2                      # dv/dy = 0
+               + ((g_top, 3) / TINF) ** 2)            # dT/dy = 0
 
     + jnp.mean(((q_out[:, 2] * q_out[:, 3] / TINF - 1.0)) ** 2)  # p = p_inf (= TINF)
     )

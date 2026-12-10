@@ -52,7 +52,7 @@ W_BC = 5   #Weight penalty of boundary conditions
 WIND_UP = 1000   #Determines how quickly physics is added to loss funciton
 
 HERE = Path(__file__).resolve().parent
-PLOT_DIR = HERE / "plots"
+PLOT_DIR = HERE / "plots2"
 
 
 
@@ -507,8 +507,8 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     R = q_ref[:, :4].reshape(*shape, 4)                  # drop the pressure column
     for k, (name, lab) in enumerate(zip(NAMES, LABELS)):
         lo, hi = np.nanmin(R[..., k]), np.nanmax(R[..., k])
-        plot_field(X, Y, P[..., k], f"PINN {name}", f"{name}_PINN.png", lab, lo, hi)
-        plot_field(X, Y, R[..., k], f"Reference {name}", f"{name}_ref.png", lab, lo, hi)
+        plot_field(X, Y, P[..., k], f"PINN {name}", f"{name}_PINN.png", lab)
+        plot_field(X, Y, R[..., k], f"Reference {name}", f"{name}_ref.png", lab)
         E = np.abs(P[..., k] - R[..., k])
         plot_field(X, Y, E, f"|error| {name}", f"{name}_error.png", lab, 0.0, np.nanquantile(E, 0.99))
 
@@ -516,8 +516,8 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     p_pred = P[..., 2] * P[..., 3]
     p_ref = q_ref[:, 4].reshape(shape)
     lo, hi = np.nanmin(p_ref), np.nanmax(p_ref)
-    plot_field(X, Y, p_pred, "PINN pressure", "p_PINN.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
-    plot_field(X, Y, p_ref, "Reference pressure", "p_ref.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
+    plot_field(X, Y, p_pred, "PINN pressure", "p_PINN.png", r"$p/p_\infty$", cmap="RdBu_r")
+    plot_field(X, Y, p_ref, "Reference pressure", "p_ref.png", r"$p/p_\infty$", cmap="RdBu_r")
     E = np.abs(p_pred - p_ref)
     plot_field(X, Y, E, "|error| p", "p_error.png", r"$p/p_\infty$", 0.0, np.nanquantile(E, 0.99))
 
