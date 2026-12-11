@@ -67,7 +67,7 @@ W_VISC = 1   #Weight penalty of artificial viscosity
 WIND_UP = 1000   #Determines how quickly physics is added to loss funciton
 REDUCE_V = [10000,15000]    #Start reducing nu after this step between these steps
 K = 1               #Exponent of nu decay
-nu0 = 7.5e-4  #Inital artificial viscosity
+nu0 = 7.5e-4  #Initial artificial viscosity
 
 HERE = Path(__file__).resolve().parent
 PLOT_DIR = HERE / "plots"
@@ -83,6 +83,7 @@ class TrainOutput(NamedTuple):
     epoch: int
     loss_d: list
     loss_f: list
+    loss_v: list 
 
 # ---------------------------------------------------------------- network
 def init_params(key, sizes):
@@ -113,7 +114,7 @@ def prim(params, xy):
 
     o = mlp(params, x_con)
 
-    return jnp.array([o[0], o[1], jnp.exp(o[2]), TINF * jnp.exp(o[3])])
+    return jnp.array([o[0], o[1], jnp.exp(o[2]), TINF * jnp.exp(o[3]), jnp.exp(o[4])])
 
 # ---------------------------------------------------------------- PDE
 def fluxes(params, xy):
@@ -135,7 +136,7 @@ def fluxes(params, xy):
     q = jnp.sqrt(u**2 + v**2)
 
     p = rho * T
-    rhoE = p / (GAMMA - 1.0) + 0.5 * rho * q**2
+    rhoE = p / (GAMMA - 1.0) + 0.5 * rho * (u**2 + v**2)
 
     Fx = jnp.array([rho * u,
                     rho * u * u + p - txx,
@@ -152,7 +153,6 @@ def fluxes(params, xy):
 
 @jit
 def conserved(params, xy):
-
     u, v, rho, T, *_ = prim(params, xy)   
     p = rho * T
     rhoE = p / (GAMMA - 1.0) + 0.5 * rho * (u**2 + v**2)
@@ -207,20 +207,17 @@ def loss_df(params, bc):
                + ((q_in[:, 3] / TINF - 1.0)) ** 2) # T = T_inf
 
     + jnp.mean(q_sym[:, 1] ** 2                         # v = 0
-               + (g_sym, 0) ** 2                      # du/dy = 0
-               + (g_sym, 2) ** 2                      # drho/dy = 0
-               + ((g_sym, 3) / TINF) ** 2)            # dT/dy = 0
+               + g_sym[:,0,1] ** 2                      # du/dy = 0
+               + g_sym[:,2,1] ** 2                      # drho/dy = 0
+               + (g_sym[:,3,1] / TINF) ** 2)            # dT/dy = 0
 
-    + jnp.mean(((q_top[:, 2] * q_top[:, 3] / TINF - 1.0)) ** 2   # p = p_inf (= TINF)
-               + (g_top, 0) ** 2                      # du/dy = 0
-               + (g_top, 1) ** 2                      # dv/dy = 0
-               + ((g_top, 3) / TINF) ** 2)            # dT/dy = 0
+    + jnp.mean(((q_top[:, 2] * q_top[:, 3] / TINF - 1.0)) ** 2)   # p = p_inf (= TINF)
 
     + jnp.mean(((q_out[:, 2] * q_out[:, 3] / TINF - 1.0)) ** 2)  # p = p_inf (= TINF)
     )
 
     if AdiabaticWall:
-        loss_bc += jnp.mean(q_wall[:, 0]**2 + q_wall[:, 1]**2 + (dY(g_wall, 3) / TINF)**2)     # dT/dy = 0
+        loss_bc += jnp.mean(q_wall[:, 0]**2 + q_wall[:, 1]**2 + ((g_wall[:,3,1]) / TINF)**2)     # dT/dy = 0
     else:
         loss_bc += jnp.mean(q_wall[:, 0]**2 + q_wall[:, 1]**2 + (q_wall[:, 3] / TINF - T_WALL / T0)**2)  # T = T_wall
 
@@ -316,6 +313,10 @@ def step_adam(opt_state, params, xy, bc, optimizer, it):
 
     """One Adam step on the network parameters."""
 
+    t1, t2 = REDUCE_V
+    frac = jnp.clip((it - t1) / (t2 - t1), 0.0, 1.0)    
+    nu_tilda = nu0 * (1.0 - frac) ** K    
+
     def total_loss(params, it):
         a = WIND_UP
         b = jnp.exp(-a / (it + 1))   # +1 avoids dividing by zero on the first step
@@ -325,12 +326,15 @@ def step_adam(opt_state, params, xy, bc, optimizer, it):
 
         ld = loss_df(params, bc)*W_BC
         lp = loss_ff(params, xy)
-        return ld*bias_d + lp*bias_f, (ld, lp)                  # (value to differentiate, aux)
+        lv = loss_visc(params, xy, nu_tilda)*W_VISC
 
-    (_, (ld, lp)), grads = value_and_grad(total_loss, has_aux=True)(params, it)  #pass unbiased loss
+
+        return ld*bias_d + lp*bias_f + lv, (ld, lp, lv)                  # (value to differentiate, aux)
+
+    (_, (ld, lp, lv)), grads = value_and_grad(total_loss, has_aux=True)(params, it)  #pass unbiased loss
     updates, opt_state = optimizer.update(grads, opt_state, params)
     params = optax.apply_updates(params, updates)
-    return params, opt_state, ld, lp
+    return params, opt_state, ld, lp, lv
 
 # ---------------------------------------------------------
 # (optimistix SSBFGS)
@@ -368,7 +372,7 @@ def train_optimistix(xy, bc, nIter, state, print_every=500,
 
     solver = optx.BestSoFarMinimiser(BFGSBacktracking(rtol=1e-14, atol=1e-14, verbose=False))
 
-    params, opt_state, epoch, loss_d, loss_f = state
+    params, opt_state, epoch, loss_d, loss_f, loss_v = state
     args = (jnp.asarray(xy), bc)
 
     def total_loss(params, args):
@@ -377,8 +381,9 @@ def train_optimistix(xy, bc, nIter, state, print_every=500,
 
         ld = loss_df(params, bc)*W_BC
         lp = loss_ff(params, xy)
+        lv = loss_visc(params, xy, 0.0)*W_VISC     # phase 3: nu_tilda = 0
 
-        return ld + lp, (ld, lp)
+        return ld + lp + lv, (ld, lp, lv)
 
     options, tags = {}, frozenset()
     f_struct, aux_struct = jax.eval_shape(total_loss, params, args)
@@ -391,20 +396,22 @@ def train_optimistix(xy, bc, nIter, state, print_every=500,
         return params, s, aux, done
 
 
-    list_d, list_f = [], []
+    list_d, list_f, list_v = [], [], []
 
     def snapshot():
         """Current state: best params so far (BestSoFarMinimiser) and the full loss history."""
         return TrainOutput(
             s.best_y, opt_state, epoch + len(list_d),
             np.concatenate([np.asarray(loss_d, dtype=float), np.asarray(jnp.stack(list_d))]),
-            np.concatenate([np.asarray(loss_f, dtype=float), np.asarray(jnp.stack(list_f))]))
+            np.concatenate([np.asarray(loss_f, dtype=float), np.asarray(jnp.stack(list_f))]),
+            np.concatenate([np.asarray(loss_v, dtype=float), np.asarray(jnp.stack(list_v))]))
 
     last_saved = 0
     for it in range(nIter):
-        params, s, (ld, lp), done = step(params, s, args)
+        params, s, (ld, lp, lv), done = step(params, s, args)
         list_d.append(ld)
         list_f.append(lp)
+        list_v.append(lv)
 
         # Checkpoint every save_every accepted steps (rejected line-search trials don't count)
         n_acc = int(s.state.num_accepted_steps)
@@ -441,7 +448,7 @@ def train_adam(lr_net, end_value, nIter, bc):
     params = init_params(key_net, LAYERS)
     opt_state = optimizer.init(params)
   
-    list_d, list_f = [], []
+    list_d, list_f, list_v = [], [], []
 
      #---Training loop---
 
@@ -451,11 +458,12 @@ def train_adam(lr_net, end_value, nIter, bc):
     pbar = trange(nIter)
     for it in pbar:
 
-        params, opt_state, ld, lp = step_adam(opt_state, params, xy, bc, optimizer, it)
+        params, opt_state, ld, lp, lv = step_adam(opt_state, params, xy, bc, optimizer, it)
         epoch = it + 1
 
         list_d.append(ld)
         list_f.append(lp)
+        list_v.append(lv)
 
         if it % 10 ==0:
 
@@ -467,8 +475,9 @@ def train_adam(lr_net, end_value, nIter, bc):
     # One device->host transfer for the whole history, instead of one per entry later on
     loss_d = np.asarray(jnp.stack(list_d))
     loss_f = np.asarray(jnp.stack(list_f))
+    loss_v = np.asarray(jnp.stack(list_v))
 
-    return TrainOutput(params, opt_state, epoch, loss_d, loss_f)
+    return TrainOutput(params, opt_state, epoch, loss_d, loss_f, loss_v)
 
 def skin_cf(params, x_wall):
     xy = jnp.stack([x_wall, jnp.zeros_like(x_wall)], axis=1)
@@ -596,7 +605,7 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     shape = X.shape
 
     ref = compressible_blasius()
-    q_pred = batched(predict_y, params, X_star)          # (N, 4): u, v, rho, T (T in U^2/R units)
+    q_pred = batched(predict_y, params, X_star)       # (N, 4): u, v, rho, T (T in U^2/R units)
     q_pred[:, 3] /= TINF                                 # T -> T/T_inf, to match the similarity solution
     q_ref = reference_fields(ref, X_star)                # (N, 4), NaN for x < X0
     m = ~np.isnan(q_ref[:, 0])
@@ -611,6 +620,7 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     plt.figure()
     plt.semilogy(out.loss_d, label="BC loss")
     plt.semilogy(out.loss_f, label="Physics loss")
+    plt.semilogy(out.loss_v, label="Viscosity loss")
     plt.title("Model performance during training")
     plt.xlabel("Epoch")
     plt.ylabel("MSE loss")
@@ -618,7 +628,7 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     save_fig("ModelPerformance.png")
 
     # ---- PINN, reference and error fields (same colour limits for PINN and reference)
-    P = q_pred.reshape(*shape, 4)
+    P = q_pred.reshape(*shape, 5)
     R = q_ref.reshape(*shape, 4)
     for k, (name, lab) in enumerate(zip(NAMES, LABELS)):
         lo, hi = np.nanmin(R[..., k]), np.nanmax(R[..., k])
@@ -627,7 +637,14 @@ def post_process(out, X_star, X, Y, bc, cols=None):
         E = np.abs(P[..., k] - R[..., k])
         plot_field(X, Y, E, f"|error| {name}", f"{name}_error.png", lab, 0.0, np.nanquantile(E, 0.99))
 
-    plot_field(X, Y, P[..., 2] * P[..., 3], "PINN pressure", "p_PINN.png", r"$p/p_\infty$", cmap="RdBu_r")
+    p_pred = P[..., 2] * P[..., 3]
+    p_ref = q_ref[:, 4].reshape(shape)
+    lo, hi = np.nanmin(p_ref), np.nanmax(p_ref)
+    plot_field(X, Y, p_pred, "PINN pressure", "p_PINN.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
+    plot_field(X, Y, p_ref, "Reference pressure", "p_ref.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
+    E = np.abs(p_pred - p_ref)
+    plot_field(X, Y, E, "|error| p", "p_error.png", r"$p/p_\infty$", 0.0, np.nanquantile(E, 0.99))
+    plot_field(X, Y, P[..., 4], "PINN viscosity factor", "nu_PINN.png", r"$\nu$")
 
     # ---- Similarity profiles and skin friction
     plot_similarity_profiles(params, ref)
@@ -666,6 +683,7 @@ def save_state(path, out):
         'epoch': out.epoch,                 # whichever field holds start_epoch + nIter
         'loss_d': np.asarray(out.loss_d, dtype=float),
         'loss_f': np.asarray(out.loss_f, dtype=float),
+        'loss_v': np.asarray(out.loss_v, dtype=float),
     }
     state = tree_util.tree_map(
         lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, state)

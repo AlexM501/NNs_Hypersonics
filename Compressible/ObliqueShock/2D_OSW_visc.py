@@ -72,7 +72,7 @@ class TrainOutput(NamedTuple):
     epoch: int
     loss_d: list
     loss_f: list
-    loss_v: list = None     # viscosity penalty history; None for checkpoints saved before it existed
+    loss_v: list 
 
 # ---------------------------------------------------------------- network
 def init_params(key, sizes):
@@ -332,9 +332,6 @@ def train_optimistix(xy, bc, nIter, state, print_every=500,
     solver = optx.BestSoFarMinimiser(BFGSBacktracking(rtol=1e-14, atol=1e-14, verbose=False))
 
     params, opt_state, epoch, loss_d, loss_f, loss_v = state
-    if loss_v is None:                               # older checkpoint without a viscosity history
-        loss_v = np.full(len(loss_d), np.nan)
-    args = (jnp.asarray(xy), bc)
 
     def total_loss(params, args):
 
