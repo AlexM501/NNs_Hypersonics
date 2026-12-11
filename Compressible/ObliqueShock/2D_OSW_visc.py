@@ -19,13 +19,23 @@ from pathlib import Path
 import os
 import pickle
 from jax import tree_util
+import argparse
 
-jax.config.update("jax_enable_x64", True)   
+jax.config.update("jax_enable_x64", True)
 
 # ----OSW solver with no artificial viscosity in solution---------
 
+# ---------------------------------------------------------------- command line
+# Usage: python 2D_OSW_visc.py --ma 4 --theta 15     (theta in degrees)
+parser = argparse.ArgumentParser(description="PINN for an oblique shock wave")
+parser.add_argument("--ma", type=float, default=2, help="freestream Mach number")
+parser.add_argument("--theta", type=float, default=10.0, help="wedge angle in degrees")
+cli, _ = parser.parse_known_args()   # ignore unknown args (e.g. from the interactive window)
+
 # ---------------------------------------------------------------- physics
-GAMMA, MA, THETA = 1.4,  3, 10 * np.pi / 180
+GAMMA = 1.4
+MA = cli.ma
+THETA = np.radians(cli.theta)
 
 RHO0 = 1  #kgm^-3
 e_INF = 1.0 / (GAMMA*(GAMMA - 1)*MA**2)
@@ -34,11 +44,11 @@ e_INF = 1.0 / (GAMMA*(GAMMA - 1)*MA**2)
 
 LAYERS = [2, 20, 20, 20, 20, 20, 20, 20, 5]
 
-NADAM = 20000   #Number of ADAM iterations
+NADAM = 200   #Number of ADAM iterations
 N_IN_ADAM = 5000  #Number of col points in ADAM stage
 LR_NET, LR_END = 1e-3, 1e-6
 
-NBROYDEN = 20000   #Number of broyden iterations
+NBROYDEN = 500  #Number of broyden iterations
 N_IN_BROYDEN = 5000   #Number of col points in Broyden stage
 
 BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residual evaluation

@@ -51,31 +51,33 @@ def shock_ratios(beta, ma):
 
     return pr, rhor, Tr
 
-TH_deg = np.degrees(TH)
+if __name__ == "__main__":     # only plot when run directly, not when imported
 
-# (title, y-label) for pressure, density and temperature ratios
-plots = [("Pressure ratio", "P/Pinf"),
-         ("Density ratio", "Rho/Rhoinf"),
-         ("Temperature ratio", "T/Tinf")]
+    TH_deg = np.degrees(TH)
 
-axes = []
-for title, ylabel in plots:
-    fig, ax = plt.subplots()
-    ax.set(title=title, xlabel="θ (deg)", ylabel=ylabel)
-    axes.append(ax)
+    # (title, y-label) for pressure, density and temperature ratios
+    plots = [("Pressure ratio", "P/Pinf"),
+             ("Density ratio", "Rho/Rhoinf"),
+             ("Temperature ratio", "T/Tinf")]
 
-for ma in MA:
-    # Shape (len(TH), 2, 3): [theta, weak/strong, pr/rhor/Tr]
-    sol = np.array([solveOSW(th, ma) for th in TH])
-    weak, strong = sol[:, 0, :].T, sol[:, 1, :].T
-    for ax, w, s in zip(axes, weak, strong):
-        line, = ax.plot(TH_deg, w, label=f"M = {ma:g}")
-        ax.plot(TH_deg, s, "--", color=line.get_color())
+    axes = []
+    for title, ylabel in plots:
+        fig, ax = plt.subplots()
+        ax.set(title=title, xlabel="θ (deg)", ylabel=ylabel)
+        axes.append(ax)
 
-for ax in axes:
-    ax.legend(title="solid: weak, dashed: strong")
+    for ma in MA:
+        # Shape (len(TH), 2, 3): [theta, weak/strong, pr/rhor/Tr]
+        sol = np.array([solveOSW(th, ma) for th in TH])
+        weak, strong = sol[:, 0, :].T, sol[:, 1, :].T
+        for ax, w, s in zip(axes, weak, strong):
+            line, = ax.plot(TH_deg, w, label=f"M = {ma:g}")
+            ax.plot(TH_deg, s, "--", color=line.get_color())
 
-plt.show()
+    for ax in axes:
+        ax.legend(title="solid: weak, dashed: strong")
+
+    plt.show()
 
 
 
