@@ -30,20 +30,17 @@ GAMMA, MA, THETA = 1.4,  3, 10 * np.pi / 180
 RHO0 = 1  #kgm^-3
 e_INF = 1.0 / (GAMMA*(GAMMA - 1)*MA**2)
 
-X_LIM, Y_LIM = [0, 1],[0, 1]  
-
 # ---------------------------------------------------------------- SETUP
 
 LAYERS = [2, 20, 20, 20, 20, 20, 20, 20, 5]
 
-NADAM = 40000   #Number of ADAM iterations
+NADAM = 20000   #Number of ADAM iterations
 N_IN_ADAM = 5000  #Number of col points in ADAM stage
-LR_NET, LR_END = 5e-3, 1e-5
+LR_NET, LR_END = 1e-3, 1e-6
 
-NBROYDEN = 40000   #Number of broyden iterations
+NBROYDEN = 20000   #Number of broyden iterations
 N_IN_BROYDEN = 5000   #Number of col points in Broyden stage
 
-PLOT_STRIDE = 1       # post-processing: plot every x-station of the reference grid
 BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residual evaluation
 
 NDATA = 2000
@@ -53,13 +50,14 @@ W_VISC = 1   #Weight penalty of artificial viscosity
 
 
 WIND_UP = 1000   #Determines how quickly physics is added to loss funciton
-REDUCE_V = [10000,20000]    #Start reducing nu after this step between these steps
+REDUCE_V = [10000,15000]    #Start reducing nu after this step between these steps
 K = 1               #Exponent of nu decay
-
 nu0 = 7.5e-4  #Inital artificial viscosity
 
 HERE = Path(__file__).resolve().parent
 PLOT_DIR = HERE / "plots"
+MODEL_NAME = f"opt_OSW_M{MA:g}_T{np.degrees(THETA):g}.pkl"
+SAVE_DIR = HERE.parent
 
 
 
@@ -126,11 +124,6 @@ def fluxes(params, xy):
                     rho * u * v,
                     rho * v * v + p,
                     rho*H*v])
-
-    w = jnp.array([rho,
-                    rho * u,
-                    rho * v,
-                    rho * E])
 
     visc = nu*((jnp.sqrt(GAMMA*p / rho)) + q)
     
@@ -322,7 +315,7 @@ class BFGSBacktracking(optx.AbstractSSBFGS):
 
 
 def train_optimistix(xy, bc, nIter, state, print_every=500,
-                     save_every=5000, save_path="opt_OSW.pkl"):
+                     save_every=5000, save_path=HERE / MODEL_NAME):
     """SSBFGS stage, driven step by step so the Hessian approximation is built up over the
     whole run (calling optx.minimise in chunks resets it to the identity every chunk, and the
     line search then spends ~40 rejected steps finding the step scale again).
@@ -332,6 +325,7 @@ def train_optimistix(xy, bc, nIter, state, print_every=500,
     solver = optx.BestSoFarMinimiser(BFGSBacktracking(rtol=1e-14, atol=1e-14, verbose=False))
 
     params, opt_state, epoch, loss_d, loss_f, loss_v = state
+    args = (jnp.asarray(xy), bc)
 
     def total_loss(params, args):
 
@@ -525,7 +519,7 @@ def reference_fields(theta, ma, X_star):
     rho, T, p = np.ones(n), np.ones(n), np.ones(n)
     u[mask], v[mask], rho[mask], T[mask], p[mask] = ur, 0.0, rhor, Tr, pr
 
-    return np.stack([u, v, rho, T, p], axis=1) 
+    return np.stack([u, v, rho, T, p], axis=1)
 
 
 def post_process(out, X_star, X, Y, bc, cols=None):
@@ -534,22 +528,67 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     X, Y = np.asarray(X), np.asarray(Y)
     shape = X.shape
 
-    q_pred = batched(predict_y, params, X_star)          # (N, 4)
+    q_pred = batched(predict_y, params, X_star)          # (N, 5)
 
-    q_ref = reference_fields(THETA, MA, X_star)                # (N, 5) 
+    q_ref= reference_fields(THETA, MA, X_star)                # (N, 5) 
 
-    # ---- Relative L2 errors. rho and T are ~1 at low Ma, so normalise by their deviation from freestream
     for k, name in enumerate(NAMES):
         base = q_ref[:, k]
         err = np.linalg.norm(q_pred[:, k] - q_ref[:, k]) / np.linalg.norm(base)
         print(f"Rel L2 error {name:>3s}: {err:.3e}")
 
+
+    def eval_properties(q_pred, X_star):
+
+        (ur, pr, rhor, tr), _, beta, _ = solveOSW(THETA, MA)
+
+        mr = ur*MA*np.sqrt(1/tr)
+
+        BUFFER = 0.05
+
+        mask = X_star[:, 1] < np.tan(beta-THETA)*X_star[:, 0] - (BUFFER/np.cos(beta-THETA))   # below the shock
+
+        q_post = q_pred[mask, :]                           # post-shock points only; keep q_pred full-size for the grid
+
+        Mr = np.mean(np.sqrt(q_post[:, 0]**2 + q_post[:, 1]**2) * MA * np.sqrt( 1 / q_post[:, 3]))
+        Tr = np.mean(q_post[:, 3])
+        Rhor = np.mean(q_post[:, 2])
+        Pr =  np.mean(q_post[:, 3] * q_post[:, 2])
+
+        rho = q_pred.reshape(*shape, 5)[..., 2]            # (nx, ny); row i = constant x
+        x, y = X[:, 0], Y[0, :]
+
+        drho = np.gradient(rho, y, axis=1)                 # d rho/dy along each row
+        j = np.argmax(np.abs(drho), axis=1)                # shock index in each row
+        y_s = y[j]
+
+        keep = (x > 0.1) & (j > 0) & (j < len(y) - 1)      # skip leading edge and rows where the shock leaves the domain
+        m = np.sum(x[keep] * y_s[keep]) / np.sum(x[keep]**2)   # least-squares slope through origin
+        beta_pred = THETA + np.arctan(m)
+
+        # One row per run: [MA, THETA, predictions (5), errors (5)]  -> shape (1, 12)
+        # Columns: 0 MA | 1 THETA | 2 Pr | 3 Rhor | 4 Tr | 5 Mr | 6 beta |
+        #          7 ePr | 8 eRhor | 9 eTr | 10 eMr | 11 ebeta     (angles in radians)
+        Predict = np.array([[MA, THETA,
+                             Pr, Rhor, Tr, Mr, beta_pred,
+                             Pr - pr, Rhor - rhor, Tr - tr, Mr - mr, beta_pred - beta]])
+
+        fname = SAVE_DIR / "Output.npy"
+        if fname.is_file():
+            data = np.vstack([np.load(fname), Predict])    # append this run as a new row
+        else:
+            data = Predict                                 # first run: start a new file
+        np.save(fname, data)
+        print(f"Saved run {len(data)} to {fname}")
+
+
+    eval_properties(q_pred, X_star)
+
     # ---- Loss history
     plt.figure()
     plt.semilogy(out.loss_d, label="BC loss")
     plt.semilogy(out.loss_f, label="Physics loss")
-    if out.loss_v is not None:
-        plt.semilogy(out.loss_v, label="Viscosity loss")
+    plt.semilogy(out.loss_v, label="Viscosity loss")
     plt.title("Model performance during training")
     plt.xlabel("Epoch")
     plt.ylabel("MSE loss")
@@ -601,7 +640,7 @@ def save_state(path, out):
         'epoch': out.epoch,                 # whichever field holds start_epoch + nIter
         'loss_d': np.asarray(out.loss_d, dtype=float),
         'loss_f': np.asarray(out.loss_f, dtype=float),
-        'loss_v': None if out.loss_v is None else np.asarray(out.loss_v, dtype=float),
+        'loss_v': np.asarray(out.loss_v, dtype=float),
     }
     state = tree_util.tree_map(
         lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, state)
@@ -620,7 +659,11 @@ if __name__ == "__main__":
 
     # Create Boundary points
 
-    BC = boundary_points(NDATA, X_LIM, Y_LIM)      # (inflow, sym, wall, top, outflow)
+    _, _, beta, _ = solveOSW(THETA, MA)
+    
+    X_LIM, Y_LIM = [0, 1],[0, np.ceil(20*np.tan(beta-THETA)) / 10]  
+
+    BC = boundary_points(NDATA, X_LIM, Y_LIM)      # (inflow, wall, top, outflow)
 
     x = jnp.linspace(X_LIM[0],X_LIM[1], 1000)
     y = jnp.linspace(Y_LIM[0],Y_LIM[1], 1000)
@@ -646,5 +689,5 @@ if __name__ == "__main__":
     # %%
     """Post process"""
     
-    save_state( HERE / "opt_OSW.pkl")
+    save_state(HERE / MODEL_NAME, out)
     post_process(out, X_star, X, Y, BC, cols=None)      # pass cols=xy_f to also plot the collocation points
