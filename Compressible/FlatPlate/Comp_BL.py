@@ -637,9 +637,12 @@ def post_process(out, X_star, X, Y, bc, cols=None):
         E = np.abs(P[..., k] - R[..., k])
         plot_field(X, Y, E, f"|error| {name}", f"{name}_error.png", lab, 0.0, np.nanquantile(E, 0.99))
 
-    p_pred = P[..., 2] * P[..., 3]
-    p_ref = q_ref[:, 4].reshape(shape)
-    lo, hi = np.nanmin(p_ref), np.nanmax(p_ref)
+   
+    p_pred = P[..., 2] * P[..., 3]                       # rho/rho_inf * T/T_inf = p/p_inf
+    p_ref = (q_ref[:, 2] * q_ref[:, 3]).reshape(shape)
+    # p_ref is uniform, so take the colour range from the PINN's deviation from 1 (symmetric about 1)
+    dev = np.nanmax(np.abs(p_pred[~np.isnan(p_ref)] - 1.0))
+    lo, hi = 1.0 - dev, 1.0 + dev
     plot_field(X, Y, p_pred, "PINN pressure", "p_PINN.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
     plot_field(X, Y, p_ref, "Reference pressure", "p_ref.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
     E = np.abs(p_pred - p_ref)
