@@ -597,7 +597,8 @@ def reference_fields(ref, xy):
     eta_r, I_r = ref["eta"], ref["I"]
     x, y = np.asarray(xy[:, 0]), np.asarray(xy[:, 1])
     q = np.full((len(x), 4), np.nan)
-    m = x >= X0
+    m = x > 0
+    n = ~m
     x, y = x[m], y[m]
 
     I_t = y / np.sqrt(2 * x / RE)                        # target value of I(eta) = int T deta
@@ -611,6 +612,8 @@ def reference_fields(ref, xy):
     v = (u * I_t - T * f) / np.sqrt(2 * RE * x)
 
     q[m] = np.stack([u, v, 1.0 / T, T], axis=1)
+    q[n] = [1.0, 0.0, 1.0, 1.0]
+
     return q
 
 def plot_similarity_profiles(params, ref, stations=np.linspace(0.1, 1.0, 6), eta_max=8.0, n=400):
@@ -648,12 +651,11 @@ def post_process(out, X_star, X, Y, bc, dat, cols=None):
     ref = compressible_blasius()
     q_pred = batched(predict_y, params, X_star)       # (N, 4): u, v, rho, T (T in U^2/R units)
     q_pred[:, 3] /= TINF                                 # T -> T/T_inf, to match the similarity solution
-    q_ref = reference_fields(ref, X_star)                # (N, 4), NaN for x < X0
+    q_ref = reference_fields(ref, X_star)                # (N, 4)
     m = ~np.isnan(q_ref[:, 0])
 
-    # ---- Relative L2 errors. rho and T are ~1 at low Ma, so normalise by their deviation from freestream
     for k, name in enumerate(NAMES):
-        base = q_ref[m, k] - (1.0 if name in ("rho", "T") else 0.0)
+        base = q_ref[m, k]
         err = np.linalg.norm(q_pred[m, k] - q_ref[m, k]) / np.linalg.norm(base)
         print(f"Rel L2 error {name:>3s}: {err:.3e}")
 
@@ -764,15 +766,15 @@ if __name__ == "__main__":
 
     # %%
     """ADAM"""
-    out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM, bc=BC, dat=DAT)
+    #out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM, bc=BC, dat=DAT)
 
     # %%
     """SSBROYDEN"""
-    xy_f = generate_cols(N_IN_BROYDEN)
-    out = train_optimistix(xy_f, BC, DAT, nIter=NBROYDEN, state=out)
+    #xy_f = generate_cols(N_IN_BROYDEN)
+    #out = train_optimistix(xy_f, BC, DAT, nIter=NBROYDEN, state=out)
 
     # %%
     """Post process"""
     
-    save_state("opt_NS.pkl", out)
-    post_process(out, X_star, X, Y, BC, DAT, cols=xy_f)      # pass cols=xy_f to also plot the collocation points
+    out = load_state("opt_NS.pkl")
+    post_process(out, X_star, X, Y, BC, DAT, cols=None)      # pass cols=xy_f to also plot the collocation points

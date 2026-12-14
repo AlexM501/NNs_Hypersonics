@@ -23,7 +23,6 @@ import argparse
 
 jax.config.update("jax_enable_x64", True)
 
-# ----OSW solver with no artificial viscosity in solution---------
 
 # ---------------------------------------------------------------- command line
 # Usage: python 2D_OSW_visc.py --ma 4 --theta 15     (theta in degrees)
