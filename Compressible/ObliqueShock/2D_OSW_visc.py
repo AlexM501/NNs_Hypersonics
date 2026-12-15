@@ -222,7 +222,7 @@ def boundary_points(ndata, X_LIM, Y_LIM):
     n_wall2 = round(ndata*9/46 + 1)
     n_out = round(ndata*1/4.6 - 1)
 
-    in_Y = jnp.concatenate([jnp.linspace(y0+(dx/4), 0.1, n_inlet1, endpoint=False), jnp.linspace(0.1, 1, n_inlet2, endpoint=False)])
+    in_Y = jnp.concatenate([jnp.linspace(y0+(dx/4), 0.1*y1, n_inlet1, endpoint=False), jnp.linspace(0.1*y1, 1*y1, n_inlet2, endpoint=False)])
     in_X = jnp.ones_like(in_Y)*x0
     inflow = jnp.stack([in_X, in_Y], axis=1)
 
@@ -230,11 +230,11 @@ def boundary_points(ndata, X_LIM, Y_LIM):
     top_Y = jnp.ones_like(top_X)*y1
     top = jnp.stack([top_X, top_Y], axis=1)
 
-    out_Y = jnp.linspace(y0+(dx), 1, n_out, endpoint=False)
+    out_Y = jnp.linspace(y0+(dx), 1*y1, n_out, endpoint=False)
     out_X = jnp.ones_like(out_Y)*x1
     outflow = jnp.stack([out_X, out_Y], axis=1)
 
-    wall_X = jnp.concatenate([jnp.linspace(x0, 0.1, n_wall1, endpoint=False), jnp.linspace(0.1, 1, n_wall2, endpoint=True)])
+    wall_X = jnp.concatenate([jnp.linspace(x0, 0.1*x1, n_wall1, endpoint=False), jnp.linspace(0.1*x1, 1*x1, n_wall2, endpoint=True)])
     wall_Y = jnp.ones_like(wall_X)*y0
     wall = jnp.stack([wall_X, wall_Y], axis=1)
 
