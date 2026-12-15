@@ -52,7 +52,7 @@ N_IN_BROYDEN = 5000   #Number of col points in Broyden stage
 
 BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residual evaluation
 
-NDATA = 2000
+NDATA = 2300
 
 W_BC = 5   #Weight penalty of boundary conditions
 W_VISC = 1   #Weight penalty of artificial viscosity
@@ -67,6 +67,8 @@ HERE = Path(__file__).resolve().parent
 PLOT_DIR = HERE / "plots"
 MODEL_NAME = f"opt_OSW_M{MA:g}_T{np.degrees(THETA):g}.pkl"
 SAVE_DIR = HERE.parent
+
+BPD = True    #Boundary point density (increases BPD by 4 in [0,0.1]^2)
 
 
 
@@ -211,10 +213,16 @@ def boundary_points(ndata, X_LIM, Y_LIM):
     y1 = Y_LIM[1]
     
     # Create evenly spaced points around boundary
-    n_inlet = round(ndata*0.5*( (y1 - y0) / (x1 - x0 + y1 - y0)))
-    n_top = round(ndata*0.5*( (x1 - x0) / (x1 - x0 + y1 - y0)))
+    dx = 4.6/ndata
 
-    in_Y = jnp.linspace(y0, y1, n_inlet, endpoint=True)
+    n_inlet1 = round(ndata*2/23 - 1)
+    n_inlet2 = round(ndata*9/46)
+    n_top = round(ndata*1/4.6 + 1)
+    n_wall1 = round(ndata*2/23)
+    n_wall2 = round(ndata*9/46 + 1)
+    n_out = round(ndata*1/4.6 - 1)
+
+    in_Y = jnp.concatenate([jnp.linspace(y0+(dx/4), 0.1, n_inlet1, endpoint=False), jnp.linspace(0.1, 1, n_inlet2, endpoint=False)])
     in_X = jnp.ones_like(in_Y)*x0
     inflow = jnp.stack([in_X, in_Y], axis=1)
 
@@ -222,11 +230,11 @@ def boundary_points(ndata, X_LIM, Y_LIM):
     top_Y = jnp.ones_like(top_X)*y1
     top = jnp.stack([top_X, top_Y], axis=1)
 
-    out_Y = in_Y
-    out_X = jnp.ones_like(in_Y)*x1
+    out_Y = jnp.linspace(y0+(dx), 1, n_out, endpoint=False)
+    out_X = jnp.ones_like(out_Y)*x1
     outflow = jnp.stack([out_X, out_Y], axis=1)
 
-    wall_X = top_X
+    wall_X = jnp.concatenate([jnp.linspace(x0, 0.1, n_wall1, endpoint=False), jnp.linspace(0.1, 1, n_wall2, endpoint=True)])
     wall_Y = jnp.ones_like(wall_X)*y0
     wall = jnp.stack([wall_X, wall_Y], axis=1)
 

@@ -766,15 +766,15 @@ if __name__ == "__main__":
 
     # %%
     """ADAM"""
-    #out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM, bc=BC, dat=DAT)
+    out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM, bc=BC, dat=DAT)
 
     # %%
     """SSBROYDEN"""
-    #xy_f = generate_cols(N_IN_BROYDEN)
-    #out = train_optimistix(xy_f, BC, DAT, nIter=NBROYDEN, state=out)
+    xy_f = generate_cols(N_IN_BROYDEN)
+    out = train_optimistix(xy_f, BC, DAT, nIter=NBROYDEN, state=out)
 
     # %%
     """Post process"""
     
-    out = load_state("opt_NS.pkl")
+    save_state("opt_NS.pkl", out)
     post_process(out, X_star, X, Y, BC, DAT, cols=None)      # pass cols=xy_f to also plot the collocation points
