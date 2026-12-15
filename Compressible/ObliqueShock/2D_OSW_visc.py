@@ -43,11 +43,11 @@ e_INF = 1.0 / (GAMMA*(GAMMA - 1)*MA**2)
 
 LAYERS = [2, 20, 20, 20, 20, 20, 20, 20, 5]
 
-NADAM = 200   #Number of ADAM iterations
+NADAM = 30000   #Number of ADAM iterations
 N_IN_ADAM = 5000  #Number of col points in ADAM stage
 LR_NET, LR_END = 1e-3, 1e-6
 
-NBROYDEN = 500  #Number of broyden iterations
+NBROYDEN = 20000  #Number of broyden iterations
 N_IN_BROYDEN = 5000   #Number of col points in Broyden stage
 
 BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residual evaluation
@@ -59,7 +59,7 @@ W_VISC = 1   #Weight penalty of artificial viscosity
 
 
 WIND_UP = 1000   #Determines how quickly physics is added to loss funciton
-REDUCE_V = [10000,15000]    #Start reducing nu after this step between these steps
+REDUCE_V = [10000,20000]    #Start reducing nu after this step between these steps
 K = 1               #Exponent of nu decay
 nu0 = 7.5e-4  #Inital artificial viscosity
 
