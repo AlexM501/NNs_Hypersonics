@@ -19,42 +19,48 @@ from pathlib import Path
 import os
 import pickle
 from jax import tree_util
+import argparse
 
-jax.config.update("jax_enable_x64", True)   
+jax.config.update("jax_enable_x64", True)
 
 # ----OSW solver with no artificial viscosity in solution---------
 
+# Usage: python 2D_OSW_visc.py --ma 4 --theta 15     (theta in degrees)
+parser = argparse.ArgumentParser(description="PINN for an oblique shock wave")
+parser.add_argument("--ma", type=float, default=2, help="freestream Mach number")
+parser.add_argument("--theta", type=float, default=5, help="wedge angle in degrees")
+cli, _ = parser.parse_known_args()   # ignore unknown args (e.g. from the interactive window)
+
 # ---------------------------------------------------------------- physics
-GAMMA, MA, THETA = 1.4,  3, 10 * np.pi / 180
+GAMMA = 1.4
+MA = cli.ma
+THETA = np.radians(cli.theta)
 
 RHO0 = 1  #kgm^-3
 e_INF = 1.0 / (GAMMA*(GAMMA - 1)*MA**2)
 
-X_LIM, Y_LIM = [0, 1],[0, 1]  
-
 # ---------------------------------------------------------------- SETUP
 
-LAYERS = [2, 20, 20, 20, 20, 20, 20, 20, 4]
+LAYERS = [2, 50, 50, 50, 50, 50, 4]
 
 NADAM = 40000   #Number of ADAM iterations
 N_IN_ADAM = 5000  #Number of col points in ADAM stage
-LR_NET, LR_END = 5e-3, 1e-5
+LR_NET, LR_END = 1e-3, 1e-6
 
-NBROYDEN = 40000   #Number of broyden iterations
-N_IN_BROYDEN = 5000   #Number of col points in Broyden stage
+NSSBFGS = 20000  #Number of SSBFGS iterations
+N_IN_SSBFGS = 5000   #Number of col points in SSBFGS stage
 
-PLOT_STRIDE = 1       # post-processing: plot every x-station of the reference grid
 BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residual evaluation
 
 NDATA = 2000
 
-W_BC = 5   #Weight penalty of boundary conditions
+W_BC = 10   #Weight penalty of boundary conditions
 WIND_UP = 1000   #Determines how quickly physics is added to loss funciton
 
 HERE = Path(__file__).resolve().parent
-PLOT_DIR = HERE / "plots2"
-
-
+PLOT_DIR = HERE / "plots"
+MODEL_NAME = f"opt_OSW_M{MA:g}_T{np.degrees(THETA):g}.pkl"
+SAVE_DIR = HERE
 
 # %%
 """Functions""" 
@@ -274,7 +280,7 @@ class BFGSBacktracking(optx.AbstractSSBFGS):
 
 
 def train_optimistix(xy, bc, nIter, state, print_every=500,
-                     save_every=5000, save_path="opt_OSW.pkl"):
+                     save_every=5000, save_path=HERE / MODEL_NAME):
     """SSBFGS stage, driven step by step so the Hessian approximation is built up over the
     whole run (calling optx.minimise in chunks resets it to the identity every chunk, and the
     line search then spends ~40 rejected steps finding the step scale again).
@@ -473,7 +479,7 @@ def reference_fields(theta, ma, X_star):
     rho, T, p = np.ones(n), np.ones(n), np.ones(n)
     u[mask], v[mask], rho[mask], T[mask], p[mask] = ur, 0.0, rhor, Tr, pr
 
-    return np.stack([u, v, rho, T, p], axis=1) 
+    return np.stack([u, v, rho, T, p], axis=1)
 
 
 def post_process(out, X_star, X, Y, bc, cols=None):
@@ -486,11 +492,55 @@ def post_process(out, X_star, X, Y, bc, cols=None):
 
     q_ref = reference_fields(THETA, MA, X_star)                # (N, 5) 
 
-    # ---- Relative L2 errors. rho and T are ~1 at low Ma, so normalise by their deviation from freestream
     for k, name in enumerate(NAMES):
         base = q_ref[:, k]
         err = np.linalg.norm(q_pred[:, k] - q_ref[:, k]) / np.linalg.norm(base)
         print(f"Rel L2 error {name:>3s}: {err:.3e}")
+
+    def eval_properties(q_pred, X_star):
+
+        (ur, pr, rhor, tr), _, beta, _ = solveOSW(THETA, MA)
+
+        mr = ur*MA*np.sqrt(1/tr)
+
+        BUFFER = 0.05
+
+        mask = X_star[:, 1] < np.tan(beta-THETA)*X_star[:, 0] - (BUFFER/np.cos(beta-THETA))   # below the shock
+
+        q_post = q_pred[mask, :]                           # post-shock points only; keep q_pred full-size for the grid
+
+        Mr = np.mean(np.sqrt(q_post[:, 0]**2 + q_post[:, 1]**2) * MA * np.sqrt( 1 / q_post[:, 3]))
+        Tr = np.mean(q_post[:, 3])
+        Rhor = np.mean(q_post[:, 2])
+        Pr =  np.mean(q_post[:, 3] * q_post[:, 2])
+
+        rho = q_pred.reshape(*shape, 4)[..., 2]            # (nx, ny); row i = constant x
+        x, y = X[:, 0], Y[0, :]
+
+        drho = np.gradient(rho, y, axis=1)                 # d rho/dy along each row
+        j = np.argmax(np.abs(drho), axis=1)                # shock index in each row
+        y_s = y[j]
+
+        keep = (x > 0.1) & (j > 0) & (j < len(y) - 1)      # skip leading edge and rows where the shock leaves the domain
+        m = np.sum(x[keep] * y_s[keep]) / np.sum(x[keep]**2)   # least-squares slope through origin
+        beta_pred = THETA + np.arctan(m)
+
+        # One row per run: [MA, THETA, predictions (5), errors (5)]  -> shape (1, 12)
+        # Columns: 0 MA | 1 THETA | 2 Pr | 3 Rhor | 4 Tr | 5 Mr | 6 beta |
+        #          7 ePr | 8 eRhor | 9 eTr | 10 eMr | 11 ebeta     (angles in radians)
+        Predict = np.array([[MA, THETA,
+                             Pr, Rhor, Tr, Mr, beta_pred,
+                             Pr - pr, Rhor - rhor, Tr - tr, Mr - mr, beta_pred - beta]])
+
+        fname = SAVE_DIR / "Output.npy"
+        if fname.is_file():
+            data = np.vstack([np.load(fname), Predict])    # append this run as a new row
+        else:
+            data = Predict                                 # first run: start a new file
+        np.save(fname, data)
+        print(f"Saved run {len(data)} to {fname}")
+
+    eval_properties(q_pred, X_star)
 
     # ---- Loss history
     plt.figure()
@@ -507,8 +557,8 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     R = q_ref[:, :4].reshape(*shape, 4)                  # drop the pressure column
     for k, (name, lab) in enumerate(zip(NAMES, LABELS)):
         lo, hi = np.nanmin(R[..., k]), np.nanmax(R[..., k])
-        plot_field(X, Y, P[..., k], f"PINN {name}", f"{name}_PINN.png", lab)
-        plot_field(X, Y, R[..., k], f"Reference {name}", f"{name}_ref.png", lab)
+        plot_field(X, Y, P[..., k], f"PINN {name}", f"{name}_PINN.png", lab, lo, hi)
+        plot_field(X, Y, R[..., k], f"Reference {name}", f"{name}_ref.png", lab, lo, hi)
         E = np.abs(P[..., k] - R[..., k])
         plot_field(X, Y, E, f"|error| {name}", f"{name}_error.png", lab, 0.0, np.nanquantile(E, 0.99))
 
@@ -516,8 +566,8 @@ def post_process(out, X_star, X, Y, bc, cols=None):
     p_pred = P[..., 2] * P[..., 3]
     p_ref = q_ref[:, 4].reshape(shape)
     lo, hi = np.nanmin(p_ref), np.nanmax(p_ref)
-    plot_field(X, Y, p_pred, "PINN pressure", "p_PINN.png", r"$p/p_\infty$", cmap="RdBu_r")
-    plot_field(X, Y, p_ref, "Reference pressure", "p_ref.png", r"$p/p_\infty$", cmap="RdBu_r")
+    plot_field(X, Y, p_pred, "PINN pressure", "p_PINN.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
+    plot_field(X, Y, p_ref, "Reference pressure", "p_ref.png", r"$p/p_\infty$", lo, hi, cmap="RdBu_r")
     E = np.abs(p_pred - p_ref)
     plot_field(X, Y, E, "|error| p", "p_error.png", r"$p/p_\infty$", 0.0, np.nanquantile(E, 0.99))
 
@@ -564,7 +614,11 @@ if __name__ == "__main__":
 
     # Create Boundary points
 
-    BC = boundary_points(NDATA, X_LIM, Y_LIM)      # (inflow, sym, wall, top, outflow)
+    _, _, beta, _ = solveOSW(THETA, MA)
+        
+    X_LIM, Y_LIM = [0, 1],[0, np.ceil(20*np.tan(beta-THETA)) / 10]  
+
+    BC = boundary_points(NDATA, X_LIM, Y_LIM)      # (inflow, wall, top, outflow)
 
     x = jnp.linspace(X_LIM[0],X_LIM[1], 1000)
     y = jnp.linspace(Y_LIM[0],Y_LIM[1], 1000)
@@ -580,15 +634,15 @@ if __name__ == "__main__":
 
     # %%
     """ADAM"""
-    #out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM, bc=BC)
+    out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM, bc=BC)
 
     # %%
-    """SSBROYDEN"""
-    xy_f = generate_cols(N_IN_BROYDEN)
-    #out = train_optimistix(xy_f, BC, nIter=NBROYDEN, state=out)
+    """SSBFGS"""
+    xy_f = generate_cols(N_IN_SSBFGS)
+    out = train_optimistix(xy_f, BC, nIter=NSSBFGS, state=out)
 
     # %%
     """Post process"""
-    
-    out = load_state( HERE / "opt_OSW.pkl")
-    post_process(out, X_star, X, Y, BC, cols=None)      # pass cols=xy_f to also plot the collocation points
+
+    save_state(HERE / MODEL_NAME, out)
+    post_process(out, X_star, X, Y, BC, cols=xy_f)      # pass cols=xy_f to also plot the collocation points

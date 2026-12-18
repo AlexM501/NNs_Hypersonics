@@ -28,7 +28,7 @@ jax.config.update("jax_enable_x64", True)
 # Usage: python 2D_OSW_visc.py --ma 4 --theta 15     (theta in degrees)
 parser = argparse.ArgumentParser(description="PINN for an oblique shock wave")
 parser.add_argument("--ma", type=float, default=2, help="freestream Mach number")
-parser.add_argument("--theta", type=float, default=10.0, help="wedge angle in degrees")
+parser.add_argument("--theta", type=float, default=5, help="wedge angle in degrees")
 cli, _ = parser.parse_known_args()   # ignore unknown args (e.g. from the interactive window)
 
 # ---------------------------------------------------------------- physics
@@ -41,36 +41,32 @@ e_INF = 1.0 / (GAMMA*(GAMMA - 1)*MA**2)
 
 # ---------------------------------------------------------------- SETUP
 
-LAYERS = [2, 20, 20, 20, 20, 20, 20, 20, 5]
+LAYERS = [2, 50, 50, 50, 50, 50, 5]
 
-NADAM = 30000   #Number of ADAM iterations
+NADAM = 40000   #Number of ADAM iterations
 N_IN_ADAM = 5000  #Number of col points in ADAM stage
 LR_NET, LR_END = 1e-3, 1e-6
 
-NBROYDEN = 20000  #Number of broyden iterations
-N_IN_BROYDEN = 5000   #Number of col points in Broyden stage
+NSSBFGS = 20000  #Number of SSBFGS iterations
+N_IN_SSBFGS = 5000   #Number of col points in SSBFGS stage
 
 BATCH_SIZE = 50000    # post-processing: points per GPU batch for network/residual evaluation
 
-NDATA = 2300
+NDATA = 2000
 
-W_BC = 5   #Weight penalty of boundary conditions
+W_BC = 10   #Weight penalty of boundary conditions
 W_VISC = 1   #Weight penalty of artificial viscosity
 
 
 WIND_UP = 1000   #Determines how quickly physics is added to loss funciton
 REDUCE_V = [10000,20000]    #Start reducing nu after this step between these steps
 K = 1               #Exponent of nu decay
-nu0 = 7.5e-4  #Inital artificial viscosity
+nu0 = 1e-4  #Inital artificial viscosity
 
 HERE = Path(__file__).resolve().parent
 PLOT_DIR = HERE / "plots"
 MODEL_NAME = f"opt_OSW_M{MA:g}_T{np.degrees(THETA):g}.pkl"
-SAVE_DIR = HERE.parent
-
-BPD = True    #Boundary point density (increases BPD by 4 in [0,0.1]^2)
-
-
+SAVE_DIR = HERE
 
 # %%
 """Functions""" 
@@ -213,16 +209,10 @@ def boundary_points(ndata, X_LIM, Y_LIM):
     y1 = Y_LIM[1]
     
     # Create evenly spaced points around boundary
-    dx = 4.6/ndata
+    n_inlet = round(ndata*0.5*( (y1 - y0) / (x1 - x0 + y1 - y0)))
+    n_top = round(ndata*0.5*( (x1 - x0) / (x1 - x0 + y1 - y0)))
 
-    n_inlet1 = round(ndata*2/23 - 1)
-    n_inlet2 = round(ndata*9/46)
-    n_top = round(ndata*1/4.6 + 1)
-    n_wall1 = round(ndata*2/23)
-    n_wall2 = round(ndata*9/46 + 1)
-    n_out = round(ndata*1/4.6 - 1)
-
-    in_Y = jnp.concatenate([jnp.linspace(y0+(dx/4), 0.1*y1, n_inlet1, endpoint=False), jnp.linspace(0.1*y1, 1*y1, n_inlet2, endpoint=False)])
+    in_Y = jnp.linspace(y0, y1, n_inlet, endpoint=True)
     in_X = jnp.ones_like(in_Y)*x0
     inflow = jnp.stack([in_X, in_Y], axis=1)
 
@@ -230,11 +220,11 @@ def boundary_points(ndata, X_LIM, Y_LIM):
     top_Y = jnp.ones_like(top_X)*y1
     top = jnp.stack([top_X, top_Y], axis=1)
 
-    out_Y = jnp.linspace(y0+(dx), 1*y1, n_out, endpoint=False)
-    out_X = jnp.ones_like(out_Y)*x1
+    out_Y = in_Y
+    out_X = jnp.ones_like(in_Y)*x1
     outflow = jnp.stack([out_X, out_Y], axis=1)
 
-    wall_X = jnp.concatenate([jnp.linspace(x0, 0.1*x1, n_wall1, endpoint=False), jnp.linspace(0.1*x1, 1*x1, n_wall2, endpoint=True)])
+    wall_X = top_X
     wall_Y = jnp.ones_like(wall_X)*y0
     wall = jnp.stack([wall_X, wall_Y], axis=1)
 
@@ -699,12 +689,12 @@ if __name__ == "__main__":
     out = train_adam(lr_net=LR_NET, end_value=LR_END, nIter=NADAM, bc=BC)
 
     # %%
-    """SSBROYDEN"""
-    xy_f = generate_cols(N_IN_BROYDEN)
-    out = train_optimistix(xy_f, BC, nIter=NBROYDEN, state=out)
+    """SSBFGS"""
+    xy_f = generate_cols(N_IN_SSBFGS)
+    out = train_optimistix(xy_f, BC, nIter=NSSBFGS, state=out)
 
     # %%
     """Post process"""
     
     save_state(HERE / MODEL_NAME, out)
-    post_process(out, X_star, X, Y, BC, cols=None)      # pass cols=xy_f to also plot the collocation points
+    post_process(out, X_star, X, Y, BC, cols=xy_f)      # pass cols=xy_f to also plot the collocation points

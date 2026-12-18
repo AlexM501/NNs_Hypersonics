@@ -10,7 +10,7 @@ GA = 1.4
 
 TH = np.linspace(0.0001,90,2000)*(np.pi / 180)
 
-MA = np.linspace(2,4,2)
+MA = np.linspace(2,8,4)
 
 
 HERE = Path(__file__).resolve().parent
